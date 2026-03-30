@@ -915,6 +915,9 @@ export default function BoardCanvas({
     if (e.target?.dataset?.portDot === 'true') return;   // port dot — don't start lasso
     if (e.target?.dataset?.edgeHandle === 'true') return; // edge handle — don't start lasso
     if (e.target?.dataset?.nodeCard === 'true') return;
+    // Safety-net: if mousedown reached us from inside an SVG edge path (stopPropagation should
+    // prevent this, but WebView2 can be inconsistent with SVG synthetic events)
+    if (e.target?.closest?.('[data-gd-edge-path]')) return;
     if (e.button === 0 && isDrawMode) {
       const pt = toBoardPoint(e.clientX, e.clientY);
       const width = drawTool === 'highlighter' ? Math.max(8, drawWidth * 2.2) : drawWidth;
@@ -1270,10 +1273,12 @@ export default function BoardCanvas({
                 <g key={edge.id}>
                   {/* Wide transparent hit target */}
                   <path d={edge.pathD} fill="none" stroke="transparent" strokeWidth="14"
+                    data-gd-edge-path="true"
                     style={{ pointerEvents: 'stroke', cursor: selectedEdgeId === edge.id ? 'crosshair' : 'pointer' }}
                     title={selectedEdgeId === edge.id ? 'Click to add anchor • Drag endpoints to reconnect' : undefined}
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId(null)}
+                    onMouseDown={e => { e.stopPropagation(); e.preventDefault(); }}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (editingEdgeId === edge.id) return;
