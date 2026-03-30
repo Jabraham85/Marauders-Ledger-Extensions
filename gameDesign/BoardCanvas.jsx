@@ -401,6 +401,8 @@ export default function BoardCanvas({
   // Reroute (waypoint) dragging
   const rerouteDragRef = useRef(null);   // { edgeId, rerouteIdx }
   const [rerouteDragPos, setRerouteDragPos] = useState(null);
+  // Track edge click timing for manual double-click detection (WebView2 doesn't fire dblclick on SVG paths)
+  const edgeClickRef = useRef(null);     // { edgeId, time, clientX, clientY }
 
   // Drag-to-connect state
   const dragConnectRef  = useRef(null);          // { sourceNodeId, hasMoved } – for global handlers
@@ -1272,28 +1274,31 @@ export default function BoardCanvas({
                     onMouseLeave={() => setHoveredEdgeId(null)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (editingEdgeId === edge.id) return; // label editor open, don't interfere
-                      setSelectedEdgeId(prev => prev === edge.id ? null : edge.id);
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      const pt = toBoardPoint(e.clientX, e.clientY);
-                      const newReroute = { id: `rr-${Date.now()}`, x: pt.x, y: pt.y };
-                      const existing = edge.rawReroutes || [];
-                      // Insert in positional order: find which segment this click is closest to
-                      const chain = [edge.srcPort, ...edge.reroutes, edge.tgtPort];
-                      let bestIdx = existing.length;
-                      let bestDist = Infinity;
-                      for (let i = 0; i < chain.length - 1; i++) {
-                        const a = chain[i], b = chain[i + 1];
-                        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-                        const d = Math.hypot((pt.x + CANVAS_CENTER) - mx, (pt.y + CANVAS_CENTER) - my);
-                        if (d < bestDist) { bestDist = d; bestIdx = i; }
+                      if (editingEdgeId === edge.id) return;
+                      const now = Date.now();
+                      const prev = edgeClickRef.current;
+                      // Manual double-click detection (WebView2 doesn't fire dblclick on SVG paths)
+                      if (prev && prev.edgeId === edge.id && now - prev.time < 400) {
+                        edgeClickRef.current = null;
+                        const pt = toBoardPoint(e.clientX, e.clientY);
+                        const newReroute = { id: `rr-${now}`, x: pt.x, y: pt.y };
+                        const existing = edge.rawReroutes || [];
+                        const chain = [edge.srcPort, ...edge.reroutes, edge.tgtPort];
+                        let bestIdx = existing.length, bestDist = Infinity;
+                        for (let i = 0; i < chain.length - 1; i++) {
+                          const a = chain[i], b = chain[i + 1];
+                          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+                          const d = Math.hypot((pt.x + CANVAS_CENTER) - mx, (pt.y + CANVAS_CENTER) - my);
+                          if (d < bestDist) { bestDist = d; bestIdx = i; }
+                        }
+                        const updated = [...existing];
+                        updated.splice(bestIdx, 0, newReroute);
+                        onUpdateEdge?.(edge.id, { reroutes: updated });
+                        setSelectedEdgeId(edge.id);
+                        return;
                       }
-                      const updated = [...existing];
-                      updated.splice(bestIdx, 0, newReroute);
-                      onUpdateEdge?.(edge.id, { reroutes: updated });
-                      setSelectedEdgeId(edge.id);
+                      edgeClickRef.current = { edgeId: edge.id, time: now, clientX: e.clientX, clientY: e.clientY };
+                      setSelectedEdgeId(sel => sel === edge.id ? null : edge.id);
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
