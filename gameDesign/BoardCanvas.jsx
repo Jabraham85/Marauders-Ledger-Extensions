@@ -108,45 +108,32 @@ function NodeTypeIcon({ type, size = 16, color }) {
   );
 }
 
-// ─── 8-port connection system ─────────────────────────────────────────────────
-const PORTS = ['top', 'topRight', 'right', 'bottomRight', 'bottom', 'bottomLeft', 'left', 'topLeft'];
-
-function getPortPosition(cx, cy, hw, hh, portId) {
-  const r = 6;
-  switch (portId) {
-    case 'top':         return { x: cx,          y: cy - hh,      side: 'top' };
-    case 'topRight':    return { x: cx + hw - r,  y: cy - hh + r,  side: 'right' };
-    case 'right':       return { x: cx + hw,      y: cy,           side: 'right' };
-    case 'bottomRight': return { x: cx + hw - r,  y: cy + hh - r,  side: 'bottom' };
-    case 'bottom':      return { x: cx,           y: cy + hh,      side: 'bottom' };
-    case 'bottomLeft':  return { x: cx - hw + r,  y: cy + hh - r,  side: 'bottom' };
-    case 'left':        return { x: cx - hw,      y: cy,           side: 'left' };
-    case 'topLeft':     return { x: cx - hw + r,  y: cy - hh + r,  side: 'top' };
-    default:            return { x: cx + hw,      y: cy,           side: 'right' };
+// ─── UE Blueprint-style pin + bezier edge system ──────────────────────────────
+// Compute left/right anchor pins for an edge (exits right→enters left, or reversed for feedback)
+function getEdgePins(srcCx, srcCy, srcHw, _srcHh, tgtCx, tgtCy, tgtHw, _tgtHh) {
+  if (tgtCx >= srcCx) {
+    return {
+      src: { x: srcCx + srcHw, y: srcCy, side: 'right' },
+      tgt: { x: tgtCx - tgtHw, y: tgtCy, side: 'left'  },
+    };
   }
+  return {
+    src: { x: srcCx - srcHw, y: srcCy, side: 'left'  },
+    tgt: { x: tgtCx + tgtHw, y: tgtCy, side: 'right' },
+  };
 }
 
-function getNearestPort(cx, cy, hw, hh, targetX, targetY) {
-  let best = null, bestDist = Infinity;
-  for (const portId of PORTS) {
-    const pos = getPortPosition(cx, cy, hw, hh, portId);
-    const d = Math.hypot(pos.x - targetX, pos.y - targetY);
-    if (d < bestDist) { bestDist = d; best = { ...pos, portId }; }
-  }
-  return best;
+// Smooth cubic bezier (UE Blueprint style) — control points extend horizontally from each pin
+function bezierEdgePath(x1, y1, srcSide, x2, y2) {
+  const dx = Math.abs(x2 - x1);
+  const cp = Math.max(60, dx * 0.55);
+  const s  = srcSide === 'left' ? -1 : 1;
+  return `M ${x1} ${y1} C ${x1 + s * cp} ${y1} ${x2 - s * cp} ${y2} ${x2} ${y2}`;
 }
 
-// CSS positions of 8 port dots relative to node card (dot is 10x10)
-const PORT_DOT_STYLES = [
-  { id: 'top',         style: { left: 'calc(50% - 5px)', top:    '-5px'  } },
-  { id: 'topRight',    style: { right: '5px',            top:    '-5px'  } },
-  { id: 'right',       style: { right: '-5px',           top:    'calc(50% - 5px)' } },
-  { id: 'bottomRight', style: { right: '5px',            bottom: '-5px'  } },
-  { id: 'bottom',      style: { left: 'calc(50% - 5px)', bottom: '-5px'  } },
-  { id: 'bottomLeft',  style: { left: '5px',             bottom: '-5px'  } },
-  { id: 'left',        style: { left: '-5px',            top:    'calc(50% - 5px)' } },
-  { id: 'topLeft',     style: { left: '5px',             top:    '-5px'  } },
-];
+// (legacy stub kept to avoid breaking SVG export that calls it directly)
+function _PORTS_UNUSED() {}
+
 
 // ─── Helper functions ─────────────────────────────────────────────────────────
 function clamp(num, min, max) { return Math.max(min, Math.min(max, num)); }
@@ -231,28 +218,6 @@ function getBfsNeighbors(nodeId, edges, radius) {
   return result;
 }
 
-// Orthogonal S-curve path between two points
-function orthoSvgPath(p1x, p1y, p2x, p2y, exitSide, r, elbowFrac = 0.5) {
-  const frac = Math.max(0.05, Math.min(0.95, elbowFrac));
-  const dx = p2x - p1x, dy = p2y - p1y;
-  const adx = Math.abs(dx), ady = Math.abs(dy);
-  if (adx < 1 && ady < 1) return `M ${p1x} ${p1y} L ${p2x} ${p2y}`;
-  if (exitSide === 'right' || exitSide === 'left') {
-    if (ady < 2) return `M ${p1x} ${p1y} H ${p2x}`;
-    const midX = p1x + (p2x - p1x) * frac;
-    const cr = Math.min(r, ady / 2, Math.abs(midX - p1x), Math.abs(p2x - midX));
-    if (cr < 1) return `M ${p1x} ${p1y} H ${midX} V ${p2y} H ${p2x}`;
-    const xs1 = midX > p1x ? 1 : -1, xs2 = p2x > midX ? 1 : -1, ys = dy > 0 ? 1 : -1;
-    return [`M ${p1x} ${p1y}`, `H ${midX - xs1 * cr}`, `Q ${midX} ${p1y} ${midX} ${p1y + ys * cr}`, `V ${p2y - ys * cr}`, `Q ${midX} ${p2y} ${midX + xs2 * cr} ${p2y}`, `H ${p2x}`].join(' ');
-  } else {
-    if (adx < 2) return `M ${p1x} ${p1y} V ${p2y}`;
-    const midY = p1y + (p2y - p1y) * frac;
-    const cr = Math.min(r, adx / 2, Math.abs(midY - p1y), Math.abs(p2y - midY));
-    if (cr < 1) return `M ${p1x} ${p1y} V ${midY} H ${p2x} V ${p2y}`;
-    const ys1 = midY > p1y ? 1 : -1, ys2 = p2y > midY ? 1 : -1, xs = dx > 0 ? 1 : -1;
-    return [`M ${p1x} ${p1y}`, `V ${midY - ys1 * cr}`, `Q ${p1x} ${midY} ${p1x + xs * cr} ${midY}`, `H ${p2x - xs * cr}`, `Q ${p2x} ${midY} ${p2x} ${midY + ys2 * cr}`, `V ${p2y}`].join(' ');
-  }
-}
 
 
 // Midpoint for edge label placement
@@ -280,10 +245,9 @@ function generateBoardSVG(nodes, edges) {
     const tw = getNodeWidth(tgt), th = tgt.height || 140;
     const scx = src.x - ox + sw / 2, scy = src.y - oy + sh / 2;
     const tcx = tgt.x - ox + tw / 2, tcy = tgt.y - oy + th / 2;
-    const srcPort = getNearestPort(scx, scy, sw / 2, sh / 2, tcx, tcy);
-    const tgtPort = getNearestPort(tcx, tcy, tw / 2, th / 2, scx, scy);
+    const { src: srcPort, tgt: tgtPort } = getEdgePins(scx, scy, sw / 2, sh / 2, tcx, tcy, tw / 2, th / 2);
     const color = EDGE_COLORS[edge.relationType] || EDGE_COLOR_DEFAULT;
-    return [`<path d="${orthoSvgPath(srcPort.x, srcPort.y, tgtPort.x, tgtPort.y, srcPort.side, 10)}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#arr)"/>`];
+    return [`<path d="${bezierEdgePath(srcPort.x, srcPort.y, srcPort.side, tgtPort.x, tgtPort.y)}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#arr)"/>`];
   }).join('\n  ');
 
   const nodeRects = nodes.map((node) => {
@@ -412,7 +376,7 @@ export default function BoardCanvas({
   const [edgeLabelDraft, setEdgeLabelDraft] = useState('');
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
   // Edge dragging (elbow reshape + endpoint reconnect)
-  const edgeDragRef   = useRef(null);    // { edgeId, mode:'elbow'|'source'|'target', exitSide, srcPX, srcPY, tgtPX, tgtPY }
+  const edgeDragRef   = useRef(null);    // { edgeId, mode:'source'|'target' }
   const [edgeDragPos, setEdgeDragPos] = useState(null); // board-space cursor during edge drag
   const onUpdateEdgeRef = useRef(onUpdateEdge);
 
@@ -495,23 +459,16 @@ export default function BoardCanvas({
       const tw = getNodeWidth(tgt), th = tgt.height || 140;
       const scx = src.x + sw / 2 + CANVAS_CENTER, scy = src.y + sh / 2 + CANVAS_CENTER;
       const tcx = tgt.x + tw / 2 + CANVAS_CENTER, tcy = tgt.y + th / 2 + CANVAS_CENTER;
-      const srcPort = getNearestPort(scx, scy, sw / 2, sh / 2, tcx, tcy);
-      const tgtPort = getNearestPort(tcx, tcy, tw / 2, th / 2, scx, scy);
-      const elbowFrac = edge.elbowFrac != null ? edge.elbowFrac : 0.5;
-      const pathD = orthoSvgPath(srcPort.x, srcPort.y, tgtPort.x, tgtPort.y, srcPort.side, 10, elbowFrac);
+      const { src: srcPort, tgt: tgtPort } = getEdgePins(scx, scy, sw / 2, sh / 2, tcx, tcy, tw / 2, th / 2);
+      const pathD   = bezierEdgePath(srcPort.x, srcPort.y, srcPort.side, tgtPort.x, tgtPort.y);
       const midpoint = getEdgeMidpoint(srcPort.x, srcPort.y, tgtPort.x, tgtPort.y);
-      // Elbow point position for the drag handle
-      const isH = srcPort.side === 'right' || srcPort.side === 'left';
-      const elbowX = isH ? srcPort.x + (tgtPort.x - srcPort.x) * elbowFrac : (srcPort.x + tgtPort.x) / 2;
-      const elbowY = isH ? (srcPort.y + tgtPort.y) / 2 : srcPort.y + (tgtPort.y - srcPort.y) * elbowFrac;
       return {
         id: edge.id, pathD, midpoint,
         relationType: edge.relationType || 'supports',
         isTwoWay: TWO_WAY_TYPES.has(edge.relationType),
         label: edge.label || '',
         sourceId: edge.source, targetId: edge.target,
-        elbowFrac, srcPort, tgtPort, exitSide: srcPort.side,
-        elbowX, elbowY,
+        srcPort, tgtPort, exitSide: srcPort.side,
       };
     }).filter(Boolean);
   }, [edges, nodeMap]);
@@ -722,22 +679,9 @@ export default function BoardCanvas({
     const onMove = (e) => {
       const pt = toBoardPoint(e.clientX, e.clientY);
       setCursorBoardPos(pt);
-      // Edge elbow/endpoint drag
+      // Edge endpoint drag (bezier routes itself — only src/tgt reconnect is supported)
       if (edgeDragRef.current) {
         setEdgeDragPos(pt);
-        const { mode, edgeId, exitSide, srcPX, srcPY, tgtPX, tgtPY } = edgeDragRef.current;
-        if (mode === 'elbow') {
-          const isH = exitSide === 'right' || exitSide === 'left';
-          let frac;
-          if (isH) {
-            const span = tgtPX - srcPX;
-            frac = Math.abs(span) < 1 ? 0.5 : Math.max(0.05, Math.min(0.95, (pt.x - srcPX) / span));
-          } else {
-            const span = tgtPY - srcPY;
-            frac = Math.abs(span) < 1 ? 0.5 : Math.max(0.05, Math.min(0.95, (pt.y - srcPY) / span));
-          }
-          onUpdateEdgeRef.current?.(edgeId, { elbowFrac: frac });
-        }
         return;
       }
       // Drag-to-connect: update ghost line cursor position
@@ -1335,8 +1279,8 @@ export default function BoardCanvas({
               const fixedPort = d.mode === 'source' ? edgeLine.tgtPort : edgeLine.srcPort;
               const curX = edgeDragPos.x + CANVAS_CENTER, curY = edgeDragPos.y + CANVAS_CENTER;
               const ghostPath = d.mode === 'source'
-                ? orthoSvgPath(curX, curY, fixedPort.x, fixedPort.y, 'right', 10)
-                : orthoSvgPath(fixedPort.x, fixedPort.y, curX, curY, fixedPort.side, 10);
+                ? bezierEdgePath(curX, curY, 'right', fixedPort.x, fixedPort.y)
+                : bezierEdgePath(fixedPort.x, fixedPort.y, fixedPort.side, curX, curY);
               return (
                 <g style={{ pointerEvents: 'none' }}>
                   <path d={ghostPath} fill="none" stroke="#34d399" strokeWidth="2" strokeDasharray="8 4" strokeOpacity={0.8} />
@@ -1345,19 +1289,20 @@ export default function BoardCanvas({
               );
             })()}
 
-            {/* Drag-to-connect ghost line */}
+            {/* Drag-to-connect ghost bezier */}
             {dragConnectInfo && dragConnectPos && (() => {
               const src = nodeMap.get(dragConnectInfo.sourceNodeId);
               if (!src) return null;
               const sw = getNodeWidth(src), sh = src.height || 140;
               const scx = src.x + sw / 2 + CANVAS_CENTER, scy = src.y + sh / 2 + CANVAS_CENTER;
               const tcx = dragConnectPos.x + CANVAS_CENTER, tcy = dragConnectPos.y + CANVAS_CENTER;
-              const srcPort = getNearestPort(scx, scy, sw / 2, sh / 2, tcx, tcy);
-              const d = orthoSvgPath(srcPort.x, srcPort.y, tcx, tcy, srcPort.side, 10);
+              const portSide = dragConnectInfo.portSide || 'right';
+              const px = portSide === 'left' ? scx - sw / 2 : scx + sw / 2;
+              const d = bezierEdgePath(px, scy, portSide, tcx, tcy);
               return (
                 <g style={{ pointerEvents: 'none' }}>
-                  <path d={d} fill="none" stroke="#6366f1" strokeWidth="2" strokeDasharray="8 4" strokeOpacity={0.8} strokeLinecap="round" />
-                  <circle cx={tcx} cy={tcy} r={6} fill="#6366f1" fillOpacity={0.3} stroke="#818cf8" strokeWidth={1.5} />
+                  <path d={d} fill="none" stroke="#6366f1" strokeWidth="2.5" strokeDasharray="10 5" strokeOpacity={0.9} strokeLinecap="round" />
+                  <circle cx={tcx} cy={tcy} r={7} fill="#6366f1" fillOpacity={0.25} stroke="#818cf8" strokeWidth={2} />
                 </g>
               );
             })()}
@@ -1377,26 +1322,21 @@ export default function BoardCanvas({
             })()}
           </svg>
 
-          {/* ── Edge drag handles (DOM overlay — reliable pointer events regardless of SVG pointer-events:none) ── */}
+          {/* ── Edge drag handles (DOM overlay, two endpoints only — bezier routes itself) ── */}
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
-            // Convert SVG canvas coordinates → viewport pixel coordinates
-            const vp = (svgX, svgY) => ({
-              x: svgX * view.scale + view.x,
-              y: svgY * view.scale + view.y,
-            });
-            const src   = vp(el.srcPort.x, el.srcPort.y);
-            const tgt   = vp(el.tgtPort.x, el.tgtPort.y);
-            const elbow = vp(el.elbowX,    el.elbowY);
+            const vp = (svgX, svgY) => ({ x: svgX * view.scale + view.x, y: svgY * view.scale + view.y });
+            const src = vp(el.srcPort.x, el.srcPort.y);
+            const tgt = vp(el.tgtPort.x, el.tgtPort.y);
             const BASE = { position: 'absolute', zIndex: 35, transform: 'translate(-50%,-50%)', userSelect: 'none' };
             return (
               <>
-                {/* Source endpoint handle */}
+                {/* Source endpoint handle — indigo hollow circle (matches source node output pin style) */}
                 <div data-edge-handle="true"
-                  style={{ ...BASE, left: src.x, top: src.y, width: 14, height: 14, borderRadius: '50%',
-                    background: '#818cf8', border: '2px solid #c7d2fe',
-                    boxShadow: '0 0 0 3px rgba(129,140,248,0.35)', cursor: 'grab' }}
+                  style={{ ...BASE, left: src.x, top: src.y, width: 18, height: 18, borderRadius: '50%',
+                    background: 'rgba(10,14,28,0.88)', border: '2.5px solid #818cf8',
+                    boxShadow: '0 0 0 4px rgba(129,140,248,0.4), 0 2px 8px rgba(0,0,0,0.5)', cursor: 'grab' }}
                   title="Drag to reconnect source"
                   onMouseDown={(e) => {
                     e.stopPropagation(); e.preventDefault();
@@ -1404,29 +1344,11 @@ export default function BoardCanvas({
                     setEdgeDragPos(toBoardPoint(e.clientX, e.clientY));
                   }}
                 />
-                {/* Elbow reshape handle (diamond) */}
+                {/* Target endpoint handle — green solid circle (matches target node input pin style) */}
                 <div data-edge-handle="true"
-                  style={{ ...BASE, left: elbow.x, top: elbow.y, width: 12, height: 12, borderRadius: '2px',
-                    background: '#6366f1', border: '2px solid #a5b4fc',
-                    boxShadow: '0 0 0 3px rgba(99,102,241,0.35)', cursor: 'ew-resize',
-                    transform: 'translate(-50%,-50%) rotate(45deg)' }}
-                  title="Drag to reshape line"
-                  onMouseDown={(e) => {
-                    e.stopPropagation(); e.preventDefault();
-                    edgeDragRef.current = {
-                      edgeId: selectedEdgeId, mode: 'elbow',
-                      exitSide: el.exitSide,
-                      srcPX: el.srcPort.x - CANVAS_CENTER, srcPY: el.srcPort.y - CANVAS_CENTER,
-                      tgtPX: el.tgtPort.x - CANVAS_CENTER, tgtPY: el.tgtPort.y - CANVAS_CENTER,
-                    };
-                    setEdgeDragPos(toBoardPoint(e.clientX, e.clientY));
-                  }}
-                />
-                {/* Target endpoint handle */}
-                <div data-edge-handle="true"
-                  style={{ ...BASE, left: tgt.x, top: tgt.y, width: 14, height: 14, borderRadius: '50%',
-                    background: '#34d399', border: '2px solid #a7f3d0',
-                    boxShadow: '0 0 0 3px rgba(52,211,153,0.35)', cursor: 'grab' }}
+                  style={{ ...BASE, left: tgt.x, top: tgt.y, width: 18, height: 18, borderRadius: '50%',
+                    background: '#34d399', border: '2.5px solid #a7f3d0',
+                    boxShadow: '0 0 0 4px rgba(52,211,153,0.4), 0 2px 8px rgba(0,0,0,0.5)', cursor: 'grab' }}
                   title="Drag to reconnect target"
                   onMouseDown={(e) => {
                     e.stopPropagation(); e.preventDefault();
@@ -1629,15 +1551,18 @@ export default function BoardCanvas({
                   />
                 ))}
 
-                {/* 8-port connection dots — drag from any dot to create an edge */}
-                {PORT_DOT_STYLES.map(({ id: portId, style: portStyle }) => {
-                  const isTarget  = pendingEdgeSource !== null && pendingEdgeSource !== node.id;
-                  const isDragging = dragConnectInfo !== null;
-                  const dotColor  = isTarget ? '#10b981' : '#6366f1';
-                  const dotBorder = isTarget ? '#6ee7b7' : '#a5b4fc';
+                {/* UE Blueprint-style left (input) and right (output) anchor pins */}
+                {[{ side: 'left', style: { left: -11, top: 'calc(50% - 11px)' }, title: 'Input pin — drag to connect' },
+                  { side: 'right', style: { right: -11, top: 'calc(50% - 11px)' }, title: 'Output pin — drag to connect' }
+                ].map(({ side, style: pinStyle, title: pinTitle }) => {
+                  const isTarget = pendingEdgeSource !== null && pendingEdgeSource !== node.id;
+                  const isOutput = side === 'right';
+                  // Output pin: solid filled circle (node accent color); Input pin: hollow ring
+                  const pinBg     = isTarget ? '#10b981' : (isOutput ? color : 'rgba(10,14,28,0.85)');
+                  const pinBorder = isTarget ? '#6ee7b7' : color;
                   return (
-                    <div key={portId}
-                      title={isTarget ? 'Drop here to connect' : 'Drag to draw a connection'}
+                    <div key={side}
+                      title={isTarget ? 'Drop here to connect' : pinTitle}
                       data-port-dot="true"
                       data-edge-handle="true"
                       onMouseDown={(e) => {
@@ -1645,27 +1570,36 @@ export default function BoardCanvas({
                         e.preventDefault();
                         if (pendingEdgeSource === node.id) { onCancelEdge?.(); return; }
                         if (isTarget) { onCompleteEdge?.(node.id); return; }
-                        // Start drag-to-connect
-                        dragConnectRef.current = { sourceNodeId: node.id, hasMoved: false };
-                        setDragConnectInfo({ sourceNodeId: node.id });
+                        dragConnectRef.current = { sourceNodeId: node.id, portSide: side, hasMoved: false };
+                        setDragConnectInfo({ sourceNodeId: node.id, portSide: side });
                         setDragConnectPos(toBoardPoint(e.clientX, e.clientY));
                         onStartEdgeRef.current?.(node.id);
                       }}
                       style={{
-                        position: 'absolute', ...portStyle,
-                        zIndex: 25, width: 14, height: 14, borderRadius: '50%',
-                        background: dotColor,
-                        border: `2px solid ${dotBorder}`,
-                        boxShadow: `0 0 0 3px ${isTarget ? 'rgba(16,185,129,0.35)' : 'rgba(99,102,241,0.35)'}`,
-                        /* rest state: dim but visible so user knows the handles exist */
-                        opacity: isTarget ? 1 : 0.25,
-                        transition: 'opacity 120ms, transform 120ms, background 100ms',
+                        position: 'absolute', ...pinStyle,
+                        zIndex: 25, width: 22, height: 22, borderRadius: '50%',
+                        background: pinBg,
+                        border: `2.5px solid ${pinBorder}`,
+                        boxShadow: isTarget
+                          ? '0 0 0 4px rgba(16,185,129,0.4)'
+                          : `0 0 0 3px ${color}30, 0 2px 8px rgba(0,0,0,0.5)`,
+                        opacity: isTarget ? 1 : 0.28,
+                        transition: 'opacity 120ms, transform 120ms, box-shadow 120ms',
                         cursor: 'crosshair',
                         userSelect: 'none',
-                        /* scale up slightly on hover (CSS hover handled below) */
                       }}
-                      onMouseEnter={e => { e.currentTarget.style.opacity = '1'; e.currentTarget.style.transform = 'scale(1.3)'; }}
-                      onMouseLeave={e => { e.currentTarget.style.opacity = isTarget ? '1' : '0.25'; e.currentTarget.style.transform = 'scale(1)'; }}
+                      onMouseEnter={e => {
+                        e.currentTarget.style.opacity = '1';
+                        e.currentTarget.style.transform = 'scale(1.25)';
+                        e.currentTarget.style.boxShadow = `0 0 0 5px ${color}55, 0 2px 12px rgba(0,0,0,0.6)`;
+                      }}
+                      onMouseLeave={e => {
+                        e.currentTarget.style.opacity = isTarget ? '1' : '0.28';
+                        e.currentTarget.style.transform = 'scale(1)';
+                        e.currentTarget.style.boxShadow = isTarget
+                          ? '0 0 0 4px rgba(16,185,129,0.4)'
+                          : `0 0 0 3px ${color}30, 0 2px 8px rgba(0,0,0,0.5)`;
+                      }}
                     />
                   );
                 })}
