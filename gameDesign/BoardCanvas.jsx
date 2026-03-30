@@ -375,6 +375,7 @@ export default function BoardCanvas({
   const viewRef = useRef({ x: 0, y: 0, scale: 1 });
   const [isPanning, setIsPanning]       = useState(false);
   const [spacePressed, setSpacePressed] = useState(false);
+  const spacePressedRef = useRef(false);
   const [draftStroke, setDraftStroke]   = useState(null);
   const [lassoRect, setLassoRect]       = useState(null);
   const [contextMenu, setContextMenu]   = useState(null);
@@ -675,7 +676,7 @@ export default function BoardCanvas({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.code === 'Space') setSpacePressed(true);
+      if (e.code === 'Space') { spacePressedRef.current = true; setSpacePressed(true); }
       const activeTag = (document.activeElement?.tagName || '').toUpperCase();
       const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || document.activeElement?.isContentEditable;
       if (e.ctrlKey && e.key === 'f') { e.preventDefault(); setSearchOpen(true); return; }
@@ -700,7 +701,7 @@ export default function BoardCanvas({
         if (selectedNodeId) setFocusModeNodeId(prev => prev === selectedNodeId ? null : selectedNodeId);
       }
     };
-    const onKeyUp = (e) => { if (e.code === 'Space') setSpacePressed(false); };
+    const onKeyUp = (e) => { if (e.code === 'Space') { spacePressedRef.current = false; setSpacePressed(false); } };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => { window.removeEventListener('keydown', onKeyDown); window.removeEventListener('keyup', onKeyUp); };
@@ -948,7 +949,7 @@ export default function BoardCanvas({
       return;
     }
     if (e.button === 0 && drawTool === 'eraser') { eraseSessionRef.current = { radius: Math.max(8, drawWidth * 3) }; return; }
-    if (toolMode === 'pan' || spacePressed || e.button === 1) {
+    if (toolMode === 'pan' || spacePressedRef.current || e.button === 1) {
       panRef.current = { startX: viewRef.current.x, startY: viewRef.current.y, clientX: e.clientX, clientY: e.clientY };
       panMovedRef.current = false; setIsPanning(true); return;
     }
@@ -1303,7 +1304,7 @@ export default function BoardCanvas({
                       e.stopPropagation();
                       e.preventDefault();
                       // Space + left mousedown should reliably add anchor even if click is swallowed
-                      if (spacePressed && e.button === 0) {
+                      if (spacePressedRef.current && e.button === 0) {
                         addEdgeAnchor(edge.id, e.clientX, e.clientY);
                         setSelectedEdgeId(edge.id);
                         edgeMouseHandledRef.current = true;
@@ -1414,11 +1415,9 @@ export default function BoardCanvas({
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
-            const iz = getInteractionZoom();
-            // Convert SVG canvas coords into viewport absolute coords (zoom-aware)
             const vp = (svgX, svgY) => ({
-              x: (svgX * view.scale + view.x) * iz,
-              y: (svgY * view.scale + view.y) * iz,
+              x: svgX * view.scale + view.x,
+              y: svgY * view.scale + view.y,
             });
             const src = vp(el.srcPort.x, el.srcPort.y);
             const tgt = vp(el.tgtPort.x, el.tgtPort.y);
@@ -2071,7 +2070,9 @@ export default function BoardCanvas({
               {contextMenu.edgePoint && (
                 <>
                   <button type="button"
-                    onClick={() => {
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
                       addEdgeAnchor(contextMenu.edgeId, 0, 0, contextMenu.edgePoint);
                       setSelectedEdgeId(contextMenu.edgeId);
                       setContextMenu(null);
