@@ -408,6 +408,7 @@ export default function BoardCanvas({
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
   // Edge dragging (elbow reshape + endpoint reconnect)
   const edgeDragRef   = useRef(null);    // { edgeId, mode:'source'|'target'|'waypoint', waypointId?, liveWaypoints? }
+  const edgeMouseHandledRef = useRef(false); // prevents click toggle after space+mousedown anchor add
   const [edgeDragPos, setEdgeDragPos] = useState(null); // board-space cursor during edge drag
   const onUpdateEdgeRef = useRef(onUpdateEdge);
 
@@ -717,7 +718,7 @@ export default function BoardCanvas({
   // Mouse move/up for all drag operations
   useEffect(() => {
     const onMove = (e) => {
-      const pt = toBoardPoint(e.clientX, e.clientY);
+        const pt = toBoardPoint(e.clientX, e.clientY);
       setCursorBoardPos(pt);
       // Edge endpoint / waypoint drag
       if (edgeDragRef.current) {
@@ -909,9 +910,9 @@ export default function BoardCanvas({
     setEditingNodeId(null);
   };
 
-  // Insert a waypoint anchor into an edge at the given client coordinates
-  const addEdgeAnchor = (edgeId, clientX, clientY) => {
-    const pt       = toBoardPoint(clientX, clientY);
+  // Insert a waypoint anchor into an edge at a board point or client coordinates
+  const addEdgeAnchor = (edgeId, clientX, clientY, boardPoint = null) => {
+    const pt       = boardPoint || toBoardPoint(clientX, clientY);
     const edgeLine = edgeLines.find(el => el.id === edgeId);
     if (!edgeLine) return;
     const clickCanvas = { x: pt.x + CANVAS_CENTER, y: pt.y + CANVAS_CENTER };
@@ -952,9 +953,9 @@ export default function BoardCanvas({
       panMovedRef.current = false; setIsPanning(true); return;
     }
     if (toolMode === 'select') {
-      const pt = toBoardPoint(e.clientX, e.clientY);
-      lassoRef.current = { startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y, active: false };
-    }
+        const pt = toBoardPoint(e.clientX, e.clientY);
+        lassoRef.current = { startX: pt.x, startY: pt.y, endX: pt.x, endY: pt.y, active: false };
+      }
   };
 
   const handleBackgroundClick = (e) => {
@@ -1009,7 +1010,7 @@ export default function BoardCanvas({
     : toolMode === 'pan' || spacePressed ? 'cursor-grab'
     : placementType ? 'cursor-crosshair'
     : lassoRect ? 'cursor-crosshair'
-    : 'cursor-default';
+              : 'cursor-default';
 
   const isEmptyBoard = !nodes || nodes.length === 0;
   const username = (typeof window.appAPI?.getUsername === 'function' ? window.appAPI?.getUsername() : null) || 'You';
@@ -1190,15 +1191,15 @@ export default function BoardCanvas({
         </button>
         {legendOpen && (
           <div style={{ position: 'absolute', bottom: 'calc(100% + 4px)', left: 0, padding: '10px', borderRadius: '8px', background: 'rgba(10,14,28,0.95)', backdropFilter: 'blur(8px)', border: '1px solid rgba(100,116,139,0.4)', minWidth: '148px', whiteSpace: 'nowrap' }}>
-            {EDGE_LEGEND.map(({ type, label }) => (
+        {EDGE_LEGEND.map(({ type, label }) => (
               <div key={type} className="flex items-center gap-2 py-0.5">
                 <svg width="28" height="10" style={{ flexShrink: 0 }}>
                   <line x1="0" y1="5" x2="20" y2="5" stroke={EDGE_COLORS[type]} strokeWidth={EDGE_STROKE_WIDTHS[type] || 2} strokeDasharray={EDGE_DASH_PATTERNS[type] || undefined} />
-                  <polygon points="20,2 28,5 20,8" fill={EDGE_COLORS[type]} />
-                </svg>
+              <polygon points="20,2 28,5 20,8" fill={EDGE_COLORS[type]} />
+            </svg>
                 <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '10px', color: '#94a3b8' }}>{label}</span>
-              </div>
-            ))}
+          </div>
+        ))}
           </div>
         )}
       </div>
@@ -1238,7 +1239,7 @@ export default function BoardCanvas({
         {/* World transform container */}
         <div className="absolute left-0 top-0 origin-top-left" style={{
           width: `${CANVAS_SIZE}px`, height: `${CANVAS_SIZE}px`,
-          transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
+            transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
         }}>
           {/* SVG layer: guides + edges + drawings */}
           <svg width={CANVAS_SIZE} height={CANVAS_SIZE} className="absolute left-0 top-0 pointer-events-none" style={{ overflow: 'visible' }}>
@@ -1295,19 +1296,23 @@ export default function BoardCanvas({
                   <path d={edge.pathD} fill="none" stroke="transparent" strokeWidth="14"
                     data-gd-edge-path="true"
                     style={{ pointerEvents: 'stroke', cursor: spacePressed ? 'crosshair' : 'pointer' }}
-                    title="Right-click or Space+click to add anchor • Click to select"
+                    title="Right-click for edge options • Space+click to add anchor • Click to select"
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId(null)}
-                    onMouseDown={e => { e.stopPropagation(); e.preventDefault(); }}
-                    onClick={(e) => {
+                    onMouseDown={(e) => {
                       e.stopPropagation();
-                      if (editingEdgeId === edge.id) return;
-                      // Space + click → add anchor at click position
-                      if (spacePressed) {
+                      e.preventDefault();
+                      // Space + left mousedown should reliably add anchor even if click is swallowed
+                      if (spacePressed && e.button === 0) {
                         addEdgeAnchor(edge.id, e.clientX, e.clientY);
                         setSelectedEdgeId(edge.id);
-                        return;
+                        edgeMouseHandledRef.current = true;
                       }
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (edgeMouseHandledRef.current) { edgeMouseHandledRef.current = false; return; }
+                      if (editingEdgeId === edge.id) return;
                       setSelectedEdgeId(prev => prev === edge.id ? null : edge.id);
                     }}
                     onDoubleClick={(e) => {
@@ -1318,8 +1323,9 @@ export default function BoardCanvas({
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      // Right-click on wire → add anchor immediately at that position
-                      addEdgeAnchor(edge.id, e.clientX, e.clientY);
+                      // Right-click wire opens edge options menu at that wire position
+                      const edgePoint = toBoardPoint(e.clientX, e.clientY);
+                      openContextMenu(e.clientX, e.clientY, { edgeId: edge.id, edgePoint });
                       setSelectedEdgeId(edge.id);
                     }}
                   />
@@ -1408,11 +1414,16 @@ export default function BoardCanvas({
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
-            const vp = (svgX, svgY) => ({ x: svgX * view.scale + view.x, y: svgY * view.scale + view.y });
+            const iz = getInteractionZoom();
+            // Convert SVG canvas coords into viewport absolute coords (zoom-aware)
+            const vp = (svgX, svgY) => ({
+              x: (svgX * view.scale + view.x) * iz,
+              y: (svgY * view.scale + view.y) * iz,
+            });
             const src = vp(el.srcPort.x, el.srcPort.y);
             const tgt = vp(el.tgtPort.x, el.tgtPort.y);
             const BASE = { position: 'absolute', zIndex: 35, transform: 'translate(-50%,-50%)', userSelect: 'none' };
-            return (
+              return (
               <>
                 {/* Source endpoint handle */}
                 <div data-edge-handle="true"
@@ -1455,7 +1466,8 @@ export default function BoardCanvas({
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault(); e.stopPropagation();
-                        openContextMenu(e.clientX, e.clientY, { edgeId: selectedEdgeId, waypointId: wp.id });
+                        const edgePoint = toBoardPoint(e.clientX, e.clientY);
+                        openContextMenu(e.clientX, e.clientY, { edgeId: selectedEdgeId, waypointId: wp.id, edgePoint });
                       }}
                     />
                   );
@@ -1474,8 +1486,8 @@ export default function BoardCanvas({
                   }}
                 />
               </>
-            );
-          })()}
+              );
+            })()}
 
           {/* Lasso selection rect */}
           {lassoRect && (
@@ -1521,7 +1533,7 @@ export default function BoardCanvas({
                 key={node.id}
                 data-node-card="true"
                 data-node-id={node.id}
-                style={{
+              style={{
                   position: 'absolute',
                   left: `${node.x + CANVAS_CENTER}px`,
                   top: `${node.y + CANVAS_CENTER}px`,
@@ -1683,7 +1695,7 @@ export default function BoardCanvas({
                       data-port-dot="true"
                       data-edge-handle="true"
                       onMouseDown={(e) => {
-                        e.stopPropagation();
+                    e.stopPropagation();
                         e.preventDefault();
                         if (pendingEdgeSource === node.id) { onCancelEdge?.(); return; }
                         if (isTarget) { onCompleteEdge?.(node.id); return; }
@@ -1692,7 +1704,7 @@ export default function BoardCanvas({
                         setDragConnectPos(toBoardPoint(e.clientX, e.clientY));
                         onStartEdgeRef.current?.(node.id);
                       }}
-                      style={{
+                    style={{
                         position: 'absolute', ...pinStyle,
                         zIndex: 25, width: 22, height: 22, borderRadius: '50%',
                         background: pinBg,
@@ -1836,7 +1848,7 @@ export default function BoardCanvas({
                             {mission.playtime   && <><span style={{ color: '#6b7280' }}>Playtime:</span><span style={{ color: '#c4b5fd', textAlign: 'right' }}>{mission.playtime}</span></>}
                             {mission.season     && <><span style={{ color: '#6b7280' }}>Season:</span><span style={{ color: '#c4b5fd', textAlign: 'right' }}>{mission.season}</span></>}
                             {mission.team       && <><span style={{ color: '#6b7280' }}>Team:</span><span style={{ color: '#c4b5fd', textAlign: 'right' }}>{mission.team}</span></>}
-                          </div>
+                        </div>
                         )}
                         {[['npcs', 'NPCs', '#1e293b', '#cbd5e1'], ['locations', 'Locations', '#1e1b4b', '#a5b4fc'], ['systems', 'Systems', '#0d3d34', '#6ee7b7']].map(([key, label, bg, textC]) =>
                           Array.isArray(mission[key]) && mission[key].length > 0 && (
@@ -1844,14 +1856,14 @@ export default function BoardCanvas({
                               <div style={{ fontFamily: 'system-ui, sans-serif', fontSize: '9px', color: '#6b7280', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '2px' }}>{label}</div>
                               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '2px' }}>
                                 {mission[key].map(v => <span key={v} style={{ background: bg, color: textC, padding: '0 5px', borderRadius: '3px', fontSize: '9px', fontFamily: 'system-ui, sans-serif' }}>{v}</span>)}
-                              </div>
                             </div>
+                          </div>
                           )
                         )}
                         {mission.synopsis && (
                           <p style={{ fontFamily: "'Crimson Text', Georgia, serif", fontSize: '11px', color: '#94a3b8', lineHeight: '1.4', borderTop: `1px solid ${color}28`, paddingTop: '6px', marginTop: '4px' }}>{mission.synopsis}</p>
                         )}
-                      </div>
+                            </div>
                     )}
 
                     {/* Tags */}
@@ -1860,8 +1872,8 @@ export default function BoardCanvas({
                         {node.tags.map(tag => (
                           <span key={tag} style={{ fontFamily: 'system-ui, sans-serif', fontSize: '9px', padding: '1px 6px', borderRadius: '99px', background: `${color}1e`, color, border: `1px solid ${color}35` }}>{tag}</span>
                         ))}
-                      </div>
-                    )}
+                          </div>
+                        )}
 
                     {/* Dedicated imageNode display */}
                     {node.type === 'imageNode' && (() => {
@@ -1875,7 +1887,7 @@ export default function BoardCanvas({
                         >
                           <NodeTypeIcon type="imageNode" size={28} color={color} />
                           <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '10px', color: `${color}99` }}>Drop image here</span>
-                        </div>
+                            </div>
                       );
                     })()}
 
@@ -1891,7 +1903,7 @@ export default function BoardCanvas({
                         >
                           <NodeTypeIcon type="videoPlayer" size={28} color={color} />
                           <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '10px', color: `${color}99` }}>Drop video here</span>
-                        </div>
+                          </div>
                       );
                     })()}
 
@@ -1920,8 +1932,8 @@ export default function BoardCanvas({
                       style={{ width: '100%', textAlign: 'left', marginTop: '4px', fontSize: '10px', color: '#374151', fontFamily: 'system-ui, sans-serif', opacity: 0, transition: 'opacity 150ms', cursor: 'pointer', background: 'transparent' }}
                       className="group-hover:opacity-100"
                     >+ Comment</button>
-                  </div>
-                )}
+                      </div>
+                    )}
 
                 {/* Comment panel */}
                 {commentingNodeId === node.id && !isEditing && (
@@ -1977,8 +1989,8 @@ export default function BoardCanvas({
                       onMouseLeave={e => e.currentTarget.style.transform = 'scale(1)'}
                     >{label}</button>
                   ))}
-                </div>
-              </div>
+        </div>
+      </div>
             </div>
           )}
         </div>
@@ -2055,23 +2067,40 @@ export default function BoardCanvas({
         >
           {contextMenu.edgeId ? (
             <div style={{ padding: '4px' }}>
+              {/* Add anchor at wire position — available when context menu came from a wire/anchor click */}
+              {contextMenu.edgePoint && (
+                <>
+                  <button type="button"
+                    onClick={() => {
+                      addEdgeAnchor(contextMenu.edgeId, 0, 0, contextMenu.edgePoint);
+                      setSelectedEdgeId(contextMenu.edgeId);
+                      setContextMenu(null);
+                    }}
+                    style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#a78bfa', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
+                  >
+                    <span style={{ fontSize: '13px', lineHeight: 1 }}>◇</span>
+                    <span>Add Anchor Here</span>
+                  </button>
+                  <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
+                </>
+              )}
               {/* Remove anchor — only when right-clicked via an anchor diamond */}
               {contextMenu.waypointId && (() => {
                 const currentEdge = (edges || []).find(ed => ed.id === contextMenu.edgeId);
                 return (
                   <>
                     <button type="button"
-                      onClick={() => {
+                    onClick={() => {
                         onUpdateEdge?.(contextMenu.edgeId, {
                           waypoints: (currentEdge?.waypoints || []).filter(w => w.id !== contextMenu.waypointId),
                         });
-                        setContextMenu(null);
-                      }}
+                      setContextMenu(null);
+                    }}
                       style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#c4b5fd', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
-                    >
+                  >
                       <span style={{ fontSize: '13px', lineHeight: 1 }}>◇</span>
                       <span>Remove Anchor</span>
-                    </button>
+                  </button>
                     <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
                   </>
                 );
@@ -2092,7 +2121,7 @@ export default function BoardCanvas({
                     </svg>
                     <span style={{ fontFamily: 'system-ui, sans-serif', fontSize: '11px', color: isActive ? eColor : '#cbd5e1', fontWeight: isActive ? 700 : 400 }}>{label}</span>
                     {isActive && <span style={{ marginLeft: 'auto', color: eColor, fontSize: '11px' }}>✓</span>}
-                  </button>
+              </button>
                 );
               })}
               <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
