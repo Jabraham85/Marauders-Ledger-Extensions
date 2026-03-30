@@ -681,6 +681,7 @@ export default function BoardCanvas({
       if (isTyping) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
+        if (selectedEdgeId) { onDeleteEdge?.(selectedEdgeId); setSelectedEdgeId(null); return; }
         if (selectedNodeIds && selectedNodeIds.size > 1) onDeleteNodes?.([...selectedNodeIds]);
         else if (selectedNodeId) onDeleteNode?.(selectedNodeId);
       }
@@ -906,6 +907,25 @@ export default function BoardCanvas({
     const nodeEl = e.currentTarget?.closest?.('[data-node-card="true"]');
     if (nodeEl && nodeEl.contains(e.relatedTarget)) return;
     setEditingNodeId(null);
+  };
+
+  // Insert a waypoint anchor into an edge at the given client coordinates
+  const addEdgeAnchor = (edgeId, clientX, clientY) => {
+    const pt       = toBoardPoint(clientX, clientY);
+    const edgeLine = edgeLines.find(el => el.id === edgeId);
+    if (!edgeLine) return;
+    const clickCanvas = { x: pt.x + CANVAS_CENTER, y: pt.y + CANVAS_CENTER };
+    const allCanvas   = [
+      { x: edgeLine.srcPort.x, y: edgeLine.srcPort.y },
+      ...(edgeLine.waypoints || []),
+      { x: edgeLine.tgtPort.x, y: edgeLine.tgtPort.y },
+    ];
+    const insertIdx  = nearestSegmentInsertIndex(allCanvas, clickCanvas.x, clickCanvas.y);
+    const currentWps = (edges || []).find(ed => ed.id === edgeId)?.waypoints || [];
+    const wpIdx      = insertIdx - 1;
+    const newWp      = { id: `wp-${Date.now()}`, x: pt.x, y: pt.y };
+    const newWps     = [...currentWps.slice(0, wpIdx), newWp, ...currentWps.slice(wpIdx)];
+    onUpdateEdge?.(edgeId, { waypoints: newWps });
   };
 
   const handleBackgroundMouseDown = (e) => {
@@ -1274,31 +1294,18 @@ export default function BoardCanvas({
                   {/* Wide transparent hit target */}
                   <path d={edge.pathD} fill="none" stroke="transparent" strokeWidth="14"
                     data-gd-edge-path="true"
-                    style={{ pointerEvents: 'stroke', cursor: selectedEdgeId === edge.id ? 'crosshair' : 'pointer' }}
-                    title={selectedEdgeId === edge.id ? 'Click to add anchor • Drag endpoints to reconnect' : undefined}
+                    style={{ pointerEvents: 'stroke', cursor: spacePressed ? 'crosshair' : 'pointer' }}
+                    title="Right-click or Space+click to add anchor • Click to select"
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId(null)}
                     onMouseDown={e => { e.stopPropagation(); e.preventDefault(); }}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (editingEdgeId === edge.id) return;
-                      if (selectedEdgeId === edge.id) {
-                        // Edge already selected — add a waypoint anchor at the click position
-                        const pt = toBoardPoint(e.clientX, e.clientY); // board space
-                        const edgeLine = edgeLines.find(el => el.id === edge.id);
-                        if (!edgeLine) return;
-                        const clickCanvas = { x: pt.x + CANVAS_CENTER, y: pt.y + CANVAS_CENTER };
-                        const allCanvas = [
-                          { x: edgeLine.srcPort.x, y: edgeLine.srcPort.y },
-                          ...(edgeLine.waypoints || []),
-                          { x: edgeLine.tgtPort.x, y: edgeLine.tgtPort.y },
-                        ];
-                        const insertIdx = nearestSegmentInsertIndex(allCanvas, clickCanvas.x, clickCanvas.y);
-                        const currentWps = (edges || []).find(ed => ed.id === edge.id)?.waypoints || [];
-                        const wpIdx = insertIdx - 1; // 0-based position in currentWps
-                        const newWp = { id: `wp-${Date.now()}`, x: pt.x, y: pt.y };
-                        const newWps = [...currentWps.slice(0, wpIdx), newWp, ...currentWps.slice(wpIdx)];
-                        onUpdateEdge?.(edge.id, { waypoints: newWps });
+                      // Space + click → add anchor at click position
+                      if (spacePressed) {
+                        addEdgeAnchor(edge.id, e.clientX, e.clientY);
+                        setSelectedEdgeId(edge.id);
                         return;
                       }
                       setSelectedEdgeId(prev => prev === edge.id ? null : edge.id);
@@ -1311,7 +1318,9 @@ export default function BoardCanvas({
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      openContextMenu(e.clientX, e.clientY, { edgeId: edge.id });
+                      // Right-click on wire → add anchor immediately at that position
+                      addEdgeAnchor(edge.id, e.clientX, e.clientY);
+                      setSelectedEdgeId(edge.id);
                     }}
                   />
                   {/* Hover glow */}
@@ -1446,11 +1455,7 @@ export default function BoardCanvas({
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault(); e.stopPropagation();
-                        const currentEdge = (edges || []).find(ed => ed.id === selectedEdgeId);
-                        if (!currentEdge) return;
-                        onUpdateEdge?.(selectedEdgeId, {
-                          waypoints: (currentEdge.waypoints || []).filter(w => w.id !== wp.id),
-                        });
+                        openContextMenu(e.clientX, e.clientY, { edgeId: selectedEdgeId, waypointId: wp.id });
                       }}
                     />
                   );
@@ -2050,6 +2055,27 @@ export default function BoardCanvas({
         >
           {contextMenu.edgeId ? (
             <div style={{ padding: '4px' }}>
+              {/* Remove anchor — only when right-clicked via an anchor diamond */}
+              {contextMenu.waypointId && (() => {
+                const currentEdge = (edges || []).find(ed => ed.id === contextMenu.edgeId);
+                return (
+                  <>
+                    <button type="button"
+                      onClick={() => {
+                        onUpdateEdge?.(contextMenu.edgeId, {
+                          waypoints: (currentEdge?.waypoints || []).filter(w => w.id !== contextMenu.waypointId),
+                        });
+                        setContextMenu(null);
+                      }}
+                      style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#c4b5fd', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
+                    >
+                      <span style={{ fontSize: '13px', lineHeight: 1 }}>◇</span>
+                      <span>Remove Anchor</span>
+                    </button>
+                    <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
+                  </>
+                );
+              })()}
               <div style={{ fontFamily: 'system-ui, sans-serif', fontSize: '9px', fontWeight: 800, letterSpacing: '0.1em', color: '#64748b', padding: '6px 10px 4px', textTransform: 'uppercase' }}>Connection Type</div>
               {EDGE_LEGEND.map(({ type, label }) => {
                 const eColor = EDGE_COLORS[type] || '#94a3b8';
@@ -2071,7 +2097,7 @@ export default function BoardCanvas({
               })}
               <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
               <button type="button"
-                onClick={() => { onDeleteEdge?.(contextMenu.edgeId); setContextMenu(null); }}
+                onClick={() => { onDeleteEdge?.(contextMenu.edgeId); setSelectedEdgeId(null); setContextMenu(null); }}
                 style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#f87171', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
               >
                 <span>✕</span><span>Delete Connection</span>
