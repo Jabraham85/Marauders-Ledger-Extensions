@@ -49,9 +49,9 @@
                            "id":  "gameDesign",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\gameDesign",
                            "defaultEnabled":  true,
-                           "version":  "2.7.0",
+                           "version":  "2.5.1",
                            "category":  "views",
-                           "description":  "Game Design Board v2.7: Reroute anchor balls on wires. Right-click any connection to add an anchor at cursor, or press Space while hovering a selected wire to drop one. Anchors are draggable and removable via right-click.",
+                           "description":  "Game Design Board v2.5.1: UE Blueprint-style pins + bezier edges, reroute waypoints (double-click wire to add, drag to reposition, right-click to remove).",
                            "author":  "WB Games Studio",
                            "name":  "Game Design Studio",
                            "provides":  {

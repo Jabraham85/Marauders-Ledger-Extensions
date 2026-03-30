@@ -123,7 +123,7 @@ function getEdgePins(srcCx, srcCy, srcHw, _srcHh, tgtCx, tgtCy, tgtHw, _tgtHh) {
   };
 }
 
-// Smooth cubic bezier (UE Blueprint style) — control points extend horizontally from each pin
+// Single-segment cubic bezier between two points
 function bezierEdgePath(x1, y1, srcSide, x2, y2) {
   const dx = Math.abs(x2 - x1);
   const cp = Math.max(60, dx * 0.55);
@@ -131,39 +131,26 @@ function bezierEdgePath(x1, y1, srcSide, x2, y2) {
   return `M ${x1} ${y1} C ${x1 + s * cp} ${y1} ${x2 - s * cp} ${y2} ${x2} ${y2}`;
 }
 
-// Multi-segment bezier through an array of points with optional .side on first/last (pin side)
-// Points in SVG canvas coordinates: [{x, y, side?}]
-function multiSegmentBezierPath(points) {
-  if (points.length < 2) return '';
-  let d = `M ${points[0].x} ${points[0].y}`;
-  for (let i = 0; i < points.length - 1; i++) {
-    const a = points[i], b = points[i + 1];
-    const span = Math.max(45, Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y)) * 0.45);
-    // Control point 1 (exit from a): use pin side if present, else horizontal toward b
-    const s1 = a.side !== undefined ? (a.side === 'right' ? 1 : -1) : (b.x >= a.x ? 1 : -1);
-    // Control point 2 (entry into b): use pin side if present, else horizontal from a
-    const s2 = b.side !== undefined ? (b.side === 'right' ? 1 : -1) : (b.x >= a.x ? -1 : 1);
-    d += ` C ${a.x + s1 * span} ${a.y} ${b.x + s2 * span} ${b.y} ${b.x} ${b.y}`;
+// Multi-segment bezier through reroute waypoints (UE Blueprint reroute nodes)
+// Returns a single SVG path string: src → reroute1 → reroute2 → … → tgt
+function bezierChainPath(srcX, srcY, srcSide, tgtX, tgtY, reroutes) {
+  if (!reroutes || reroutes.length === 0) return bezierEdgePath(srcX, srcY, srcSide, tgtX, tgtY);
+  const pts = [{ x: srcX, y: srcY }, ...reroutes, { x: tgtX, y: tgtY }];
+  const segs = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = Math.abs(b.x - a.x);
+    const cp = Math.max(40, dx * 0.45);
+    const dir = (i === 0) ? (srcSide === 'left' ? -1 : 1) : (b.x >= a.x ? 1 : -1);
+    const endDir = (i === pts.length - 2) ? -dir : (b.x >= a.x ? -1 : 1);
+    if (i === 0) {
+      segs.push(`M ${a.x} ${a.y} C ${a.x + dir * cp} ${a.y} ${b.x + endDir * cp} ${b.y} ${b.x} ${b.y}`);
+    } else {
+      segs.push(`C ${a.x + dir * cp} ${a.y} ${b.x + endDir * cp} ${b.y} ${b.x} ${b.y}`);
+    }
   }
-  return d;
+  return segs.join(' ');
 }
-
-// Find the insertion index in 'allPoints' (canvas space) nearest to a click point
-function nearestSegmentInsertIndex(allPoints, px, py) {
-  let bestIdx = 1, bestDist = Infinity;
-  for (let i = 0; i < allPoints.length - 1; i++) {
-    const a = allPoints[i], b = allPoints[i + 1];
-    const dx = b.x - a.x, dy = b.y - a.y;
-    const lenSq = dx * dx + dy * dy;
-    const t  = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq));
-    const dist = Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
-    if (dist < bestDist) { bestDist = dist; bestIdx = i + 1; }
-  }
-  return bestIdx; // 1 = before first waypoint, n = after last waypoint
-}
-
-// (legacy stub kept to avoid breaking SVG export that calls it directly)
-function _PORTS_UNUSED() {}
 
 
 // ─── Helper functions ─────────────────────────────────────────────────────────
@@ -278,7 +265,8 @@ function generateBoardSVG(nodes, edges) {
     const tcx = tgt.x - ox + tw / 2, tcy = tgt.y - oy + th / 2;
     const { src: srcPort, tgt: tgtPort } = getEdgePins(scx, scy, sw / 2, sh / 2, tcx, tcy, tw / 2, th / 2);
     const color = EDGE_COLORS[edge.relationType] || EDGE_COLOR_DEFAULT;
-    return [`<path d="${bezierEdgePath(srcPort.x, srcPort.y, srcPort.side, tgtPort.x, tgtPort.y)}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#arr)"/>`];
+    const reroutes = (edge.reroutes || []).map(r => ({ x: r.x - ox, y: r.y - oy }));
+    return [`<path d="${bezierChainPath(srcPort.x, srcPort.y, srcPort.side, tgtPort.x, tgtPort.y, reroutes)}" fill="none" stroke="${color}" stroke-width="2" marker-end="url(#arr)"/>`];
   }).join('\n  ');
 
   const nodeRects = nodes.map((node) => {
@@ -406,10 +394,13 @@ export default function BoardCanvas({
   const [editingEdgeId,  setEditingEdgeId]  = useState(null);
   const [edgeLabelDraft, setEdgeLabelDraft] = useState('');
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
-  // Edge dragging (elbow reshape + endpoint reconnect)
-  const edgeDragRef   = useRef(null);    // { edgeId, mode:'source'|'target'|'waypoint', waypointId?, liveWaypoints? }
-  const [edgeDragPos, setEdgeDragPos] = useState(null); // board-space cursor during edge drag
+  // Edge endpoint dragging (reconnect)
+  const edgeDragRef   = useRef(null);    // { edgeId, mode:'source'|'target' }
+  const [edgeDragPos, setEdgeDragPos] = useState(null);
   const onUpdateEdgeRef = useRef(onUpdateEdge);
+  // Reroute (waypoint) dragging
+  const rerouteDragRef = useRef(null);   // { edgeId, rerouteIdx }
+  const [rerouteDragPos, setRerouteDragPos] = useState(null);
 
   // Drag-to-connect state
   const dragConnectRef  = useRef(null);          // { sourceNodeId, hasMoved } – for global handlers
@@ -480,7 +471,7 @@ export default function BoardCanvas({
     return { approved, concern, question, unreviewed, total: (nodes || []).length };
   }, [nodes, reviewMode]);
 
-  // Computed edge lines — bezier routed through optional waypoints (UE Blueprint reroute style)
+  // Computed edge lines (8-port routing: nearest port on both source and target)
   const edgeLines = useMemo(() => {
     return (edges || []).map((edge) => {
       const src = nodeMap.get(edge.source);
@@ -491,14 +482,8 @@ export default function BoardCanvas({
       const scx = src.x + sw / 2 + CANVAS_CENTER, scy = src.y + sh / 2 + CANVAS_CENTER;
       const tcx = tgt.x + tw / 2 + CANVAS_CENTER, tcy = tgt.y + th / 2 + CANVAS_CENTER;
       const { src: srcPort, tgt: tgtPort } = getEdgePins(scx, scy, sw / 2, sh / 2, tcx, tcy, tw / 2, th / 2);
-
-      // Build canvas-space waypoints for rendering and path computation
-      const waypointsCanvas = (edge.waypoints || []).map(wp => ({
-        id: wp.id, x: wp.x + CANVAS_CENTER, y: wp.y + CANVAS_CENTER,
-      }));
-
-      const allPoints = [{ ...srcPort }, ...waypointsCanvas, { ...tgtPort }];
-      const pathD    = multiSegmentBezierPath(allPoints);
+      const reroutes = (edge.reroutes || []).map(r => ({ ...r, x: r.x + CANVAS_CENTER, y: r.y + CANVAS_CENTER }));
+      const pathD   = bezierChainPath(srcPort.x, srcPort.y, srcPort.side, tgtPort.x, tgtPort.y, reroutes);
       const midpoint = getEdgeMidpoint(srcPort.x, srcPort.y, tgtPort.x, tgtPort.y);
       return {
         id: edge.id, pathD, midpoint,
@@ -507,34 +492,11 @@ export default function BoardCanvas({
         label: edge.label || '',
         sourceId: edge.source, targetId: edge.target,
         srcPort, tgtPort, exitSide: srcPort.side,
-        waypoints: waypointsCanvas,
+        reroutes,
+        rawReroutes: edge.reroutes || [],
       };
     }).filter(Boolean);
   }, [edges, nodeMap]);
-
-  // Add a movable waypoint anchor on an edge at a board-space point.
-  // Inserts into the nearest segment so routing order stays intuitive.
-  const addEdgeWaypointAt = useCallback((edgeId, boardPoint) => {
-    if (!edgeId || !boardPoint) return;
-    const edgeLine = edgeLines.find(el => el.id === edgeId);
-    if (!edgeLine) return;
-    const clickCanvas = { x: boardPoint.x + CANVAS_CENTER, y: boardPoint.y + CANVAS_CENTER };
-    const allCanvas = [
-      { x: edgeLine.srcPort.x, y: edgeLine.srcPort.y },
-      ...(edgeLine.waypoints || []),
-      { x: edgeLine.tgtPort.x, y: edgeLine.tgtPort.y },
-    ];
-    const insertIdx = nearestSegmentInsertIndex(allCanvas, clickCanvas.x, clickCanvas.y);
-    const currentWps = (edges || []).find(ed => ed.id === edgeId)?.waypoints || [];
-    const wpIdx = insertIdx - 1;
-    const newWp = {
-      id: `wp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      x: boardPoint.x,
-      y: boardPoint.y,
-    };
-    const newWps = [...currentWps.slice(0, wpIdx), newWp, ...currentWps.slice(wpIdx)];
-    onUpdateEdge?.(edgeId, { waypoints: newWps });
-  }, [edgeLines, edges, onUpdateEdge]);
 
   const guideSpec = useMemo(() => normalizeGuides(guides), [guides]);
 
@@ -646,7 +608,7 @@ export default function BoardCanvas({
     if (!host) return;
     const rect = host.getBoundingClientRect();
     const iz = getInteractionZoom();
-    setContextMenu({ x: Math.max(8, (clientX - rect.left) / iz), y: Math.max(8, (clientY - rect.top) / iz), ...payload });
+    setContextMenu({ x: Math.max(8, (clientX - rect.left) / iz), y: Math.max(8, (clientY - rect.top) / iz), clientX, clientY, ...payload });
   };
 
   const handleAddComment = (nodeId) => {
@@ -698,17 +660,9 @@ export default function BoardCanvas({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
+      if (e.code === 'Space') setSpacePressed(true);
       const activeTag = (document.activeElement?.tagName || '').toUpperCase();
       const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || document.activeElement?.isContentEditable;
-      if (e.code === 'Space') {
-        // If an edge is selected and currently hovered, Space drops an anchor at cursor.
-        if (!isTyping && selectedEdgeId && hoveredEdgeId === selectedEdgeId && !e.repeat) {
-          e.preventDefault();
-          addEdgeWaypointAt(selectedEdgeId, cursorBoardPos);
-          return;
-        }
-        setSpacePressed(true);
-      }
       if (e.ctrlKey && e.key === 'f') { e.preventDefault(); setSearchOpen(true); return; }
       if (isTyping) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -734,7 +688,7 @@ export default function BoardCanvas({
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     return () => { window.removeEventListener('keydown', onKeyDown); window.removeEventListener('keyup', onKeyUp); };
-  }, [selectedNodeId, selectedNodeIds, selectedEdgeId, hoveredEdgeId, cursorBoardPos, addEdgeWaypointAt, onDeleteNode, onDeleteNodes, onCancelEdge, onSelectNode, onMultiSelect, onDuplicateNode, searchOpen, focusModeNodeId, handleZoomToFit]);
+  }, [selectedNodeId, selectedNodeIds, onDeleteNode, onDeleteNodes, onCancelEdge, onSelectNode, onMultiSelect, onDuplicateNode, searchOpen, focusModeNodeId, handleZoomToFit]);
 
   // Context menu close
   useEffect(() => {
@@ -750,18 +704,21 @@ export default function BoardCanvas({
     const onMove = (e) => {
       const pt = toBoardPoint(e.clientX, e.clientY);
       setCursorBoardPos(pt);
-      // Edge endpoint / waypoint drag
+      // Reroute waypoint drag
+      if (rerouteDragRef.current) {
+        const { edgeId, rerouteIdx } = rerouteDragRef.current;
+        setRerouteDragPos(pt);
+        const edge = (edges || []).find(e => e.id === edgeId);
+        if (edge) {
+          const rr = [...(edge.reroutes || [])];
+          rr[rerouteIdx] = { ...rr[rerouteIdx], x: pt.x, y: pt.y };
+          onUpdateEdgeRef.current?.(edgeId, { reroutes: rr });
+        }
+        return;
+      }
+      // Edge endpoint drag (bezier routes itself — only src/tgt reconnect is supported)
       if (edgeDragRef.current) {
         setEdgeDragPos(pt);
-        const { mode, edgeId, waypointId } = edgeDragRef.current;
-        if (mode === 'waypoint') {
-          // Update waypoint position in real-time; mutate liveWaypoints in the ref
-          const updated = edgeDragRef.current.liveWaypoints.map(w =>
-            w.id === waypointId ? { ...w, x: pt.x, y: pt.y } : w
-          );
-          edgeDragRef.current.liveWaypoints = updated;
-          onUpdateEdgeRef.current?.(edgeId, { waypoints: updated });
-        }
         return;
       }
       // Drag-to-connect: update ghost line cursor position
@@ -820,6 +777,12 @@ export default function BoardCanvas({
     };
 
     const onUp = (e) => {
+      // Reroute waypoint drag end
+      if (rerouteDragRef.current) {
+        rerouteDragRef.current = null;
+        setRerouteDragPos(null);
+        return;
+      }
       // Edge endpoint reconnect
       if (edgeDragRef.current) {
         const { edgeId, mode } = edgeDragRef.current;
@@ -942,14 +905,13 @@ export default function BoardCanvas({
 
   const handleBackgroundMouseDown = (e) => {
     if (e.button !== 0 && e.button !== 1) return;
-    if (edgeDragRef.current) return;   // edge handle drag already claimed this mousedown
-    if (dragConnectRef.current) return; // port drag already claimed this mousedown
-    if (e.target?.dataset?.portDot === 'true') return;   // port dot — don't start lasso
-    if (e.target?.dataset?.edgeHandle === 'true') return; // edge handle — don't start lasso
+    if (edgeDragRef.current) return;
+    if (rerouteDragRef.current) return;
+    if (dragConnectRef.current) return;
+    if (e.target?.dataset?.portDot === 'true') return;
+    if (e.target?.dataset?.edgeHandle === 'true') return;
+    if (e.target?.dataset?.rerouteHandle === 'true') return;
     if (e.target?.dataset?.nodeCard === 'true') return;
-    // Safety-net: if mousedown reached us from inside an SVG edge path (stopPropagation should
-    // prevent this, but WebView2 can be inconsistent with SVG synthetic events)
-    if (e.target?.closest?.('[data-gd-edge-path]')) return;
     if (e.button === 0 && isDrawMode) {
       const pt = toBoardPoint(e.clientX, e.clientY);
       const width = drawTool === 'highlighter' ? Math.max(8, drawWidth * 2.2) : drawWidth;
@@ -1305,31 +1267,38 @@ export default function BoardCanvas({
                 <g key={edge.id}>
                   {/* Wide transparent hit target */}
                   <path d={edge.pathD} fill="none" stroke="transparent" strokeWidth="14"
-                    data-gd-edge-path="true"
-                    style={{ pointerEvents: 'stroke', cursor: selectedEdgeId === edge.id ? 'crosshair' : 'pointer' }}
-                    title={selectedEdgeId === edge.id ? 'Click to add anchor • Drag endpoints to reconnect' : undefined}
+                    style={{ pointerEvents: 'stroke', cursor: 'pointer' }}
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId(null)}
-                    onMouseDown={e => { e.stopPropagation(); e.preventDefault(); }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (editingEdgeId === edge.id) return;
-                      if (selectedEdgeId === edge.id) {
-                        // Edge already selected — click drops an anchor at cursor position
-                        addEdgeWaypointAt(edge.id, toBoardPoint(e.clientX, e.clientY));
-                        return;
-                      }
+                      if (editingEdgeId === edge.id) return; // label editor open, don't interfere
                       setSelectedEdgeId(prev => prev === edge.id ? null : edge.id);
                     }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
+                      const pt = toBoardPoint(e.clientX, e.clientY);
+                      const newReroute = { id: `rr-${Date.now()}`, x: pt.x, y: pt.y };
+                      const existing = edge.rawReroutes || [];
+                      // Insert in positional order: find which segment this click is closest to
+                      const chain = [edge.srcPort, ...edge.reroutes, edge.tgtPort];
+                      let bestIdx = existing.length;
+                      let bestDist = Infinity;
+                      for (let i = 0; i < chain.length - 1; i++) {
+                        const a = chain[i], b = chain[i + 1];
+                        const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+                        const d = Math.hypot((pt.x + CANVAS_CENTER) - mx, (pt.y + CANVAS_CENTER) - my);
+                        if (d < bestDist) { bestDist = d; bestIdx = i; }
+                      }
+                      const updated = [...existing];
+                      updated.splice(bestIdx, 0, newReroute);
+                      onUpdateEdge?.(edge.id, { reroutes: updated });
                       setSelectedEdgeId(edge.id);
-                      setEditingEdgeId(edge.id); setEdgeLabelDraft(edge.label || '');
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      openContextMenu(e.clientX, e.clientY, { edgeId: edge.id, edgePoint: toBoardPoint(e.clientX, e.clientY) });
+                      openContextMenu(e.clientX, e.clientY, { edgeId: edge.id });
                     }}
                   />
                   {/* Hover glow */}
@@ -1413,7 +1382,7 @@ export default function BoardCanvas({
             })()}
           </svg>
 
-          {/* ── Edge drag handles (DOM overlay — endpoints + waypoint anchor balls) ── */}
+          {/* ── Edge drag handles (DOM overlay, two endpoints only — bezier routes itself) ── */}
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
@@ -1423,7 +1392,7 @@ export default function BoardCanvas({
             const BASE = { position: 'absolute', zIndex: 35, transform: 'translate(-50%,-50%)', userSelect: 'none' };
             return (
               <>
-                {/* Source endpoint handle */}
+                {/* Source endpoint handle — indigo hollow circle (matches source node output pin style) */}
                 <div data-edge-handle="true"
                   style={{ ...BASE, left: src.x, top: src.y, width: 18, height: 18, borderRadius: '50%',
                     background: 'rgba(10,14,28,0.88)', border: '2.5px solid #818cf8',
@@ -1435,45 +1404,7 @@ export default function BoardCanvas({
                     setEdgeDragPos(toBoardPoint(e.clientX, e.clientY));
                   }}
                 />
-
-                {/* Waypoint anchor balls — drag to reposition, right-click to delete */}
-                {(el.waypoints || []).map((wp) => {
-                  const vpWp = vp(wp.x, wp.y);
-                  return (
-                    <div key={wp.id} data-edge-handle="true"
-                      style={{
-                        position: 'absolute', zIndex: 36, userSelect: 'none',
-                        left: vpWp.x, top: vpWp.y,
-                        width: 16, height: 16, borderRadius: '50%',
-                        background: 'rgba(15,12,42,0.95)',
-                        border: '2.5px solid #a78bfa',
-                        boxShadow: '0 0 0 4px rgba(167,139,250,0.35), 0 2px 10px rgba(0,0,0,0.55)',
-                        cursor: 'move',
-                        transform: 'translate(-50%,-50%)',
-                      }}
-                      title="Drag to reposition anchor • Right-click to remove"
-                      onMouseDown={(e) => {
-                        e.stopPropagation(); e.preventDefault();
-                        // liveWaypoints in board space (no CANVAS_CENTER)
-                        const liveWaypoints = (el.waypoints || []).map(w => ({
-                          id: w.id, x: w.x - CANVAS_CENTER, y: w.y - CANVAS_CENTER,
-                        }));
-                        edgeDragRef.current = { edgeId: selectedEdgeId, mode: 'waypoint', waypointId: wp.id, liveWaypoints };
-                        setEdgeDragPos(toBoardPoint(e.clientX, e.clientY));
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault(); e.stopPropagation();
-                        const currentEdge = (edges || []).find(ed => ed.id === selectedEdgeId);
-                        if (!currentEdge) return;
-                        onUpdateEdge?.(selectedEdgeId, {
-                          waypoints: (currentEdge.waypoints || []).filter(w => w.id !== wp.id),
-                        });
-                      }}
-                    />
-                  );
-                })}
-
-                {/* Target endpoint handle */}
+                {/* Target endpoint handle — green solid circle (matches target node input pin style) */}
                 <div data-edge-handle="true"
                   style={{ ...BASE, left: tgt.x, top: tgt.y, width: 18, height: 18, borderRadius: '50%',
                     background: '#34d399', border: '2.5px solid #a7f3d0',
@@ -1488,6 +1419,56 @@ export default function BoardCanvas({
               </>
             );
           })()}
+
+          {/* ── Reroute waypoint balls (DOM overlays for reliable pointer events) ── */}
+          {edgeLines.map((el) => {
+            if (!el.reroutes || el.reroutes.length === 0) return null;
+            const isSelected = selectedEdgeId === el.id;
+            const edgeColor = EDGE_COLORS[el.relationType] || EDGE_COLOR_DEFAULT;
+            return el.reroutes.map((rr, idx) => {
+              const vx = rr.x * view.scale + view.x;
+              const vy = rr.y * view.scale + view.y;
+              return (
+                <div key={`${el.id}-rr-${idx}`}
+                  data-reroute-handle="true"
+                  title="Drag to reposition · Right-click to remove"
+                  style={{
+                    position: 'absolute', left: vx, top: vy,
+                    width: isSelected ? 16 : 12, height: isSelected ? 16 : 12,
+                    borderRadius: '50%', transform: 'translate(-50%,-50%)',
+                    background: isSelected ? edgeColor : 'rgba(10,14,28,0.9)',
+                    border: `2px solid ${edgeColor}`,
+                    boxShadow: isSelected
+                      ? `0 0 0 4px ${edgeColor}44, 0 2px 8px rgba(0,0,0,0.5)`
+                      : `0 0 0 2px ${edgeColor}22, 0 1px 4px rgba(0,0,0,0.4)`,
+                    opacity: isSelected ? 1 : 0.55,
+                    zIndex: 36, cursor: 'grab', userSelect: 'none',
+                    transition: 'opacity 120ms, width 100ms, height 100ms, box-shadow 100ms',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.opacity = '1';
+                    e.currentTarget.style.transform = 'translate(-50%,-50%) scale(1.3)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.opacity = isSelected ? '1' : '0.55';
+                    e.currentTarget.style.transform = 'translate(-50%,-50%) scale(1)';
+                  }}
+                  onMouseDown={(e) => {
+                    e.stopPropagation(); e.preventDefault();
+                    rerouteDragRef.current = { edgeId: el.id, rerouteIdx: idx };
+                    setRerouteDragPos(toBoardPoint(e.clientX, e.clientY));
+                    setSelectedEdgeId(el.id);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault(); e.stopPropagation();
+                    const rr2 = [...(el.rawReroutes || [])];
+                    rr2.splice(idx, 1);
+                    onUpdateEdge?.(el.id, { reroutes: rr2 });
+                  }}
+                />
+              );
+            });
+          })}
 
           {/* Lasso selection rect */}
           {lassoRect && (
@@ -2088,14 +2069,31 @@ export default function BoardCanvas({
               })}
               <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
               <button type="button"
+                onClick={() => { setSelectedEdgeId(contextMenu.edgeId); setEditingEdgeId(contextMenu.edgeId); setEdgeLabelDraft(((edges || []).find(ed => ed.id === contextMenu.edgeId))?.label || ''); setContextMenu(null); }}
+                style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
+              >
+                <span style={{ fontSize: '13px' }}>✎</span><span>Edit Label</span>
+              </button>
+              <button type="button"
                 onClick={() => {
-                  addEdgeWaypointAt(contextMenu.edgeId, contextMenu.edgePoint || cursorBoardPos);
+                  const pt = toBoardPoint(contextMenu.clientX, contextMenu.clientY);
+                  const newRr = { id: `rr-${Date.now()}`, x: pt.x, y: pt.y };
+                  const existing = ((edges || []).find(ed => ed.id === contextMenu.edgeId))?.reroutes || [];
+                  onUpdateEdge?.(contextMenu.edgeId, { reroutes: [...existing, newRr] });
                   setContextMenu(null);
                 }}
-                style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#a78bfa', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
+                style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
               >
-                <span>●</span><span>Add Anchor Here</span>
+                <span style={{ fontSize: '14px', lineHeight: 1 }}>⊕</span><span>Add Reroute Point</span>
               </button>
+              {((edges || []).find(ed => ed.id === contextMenu.edgeId))?.reroutes?.length > 0 && (
+                <button type="button"
+                  onClick={() => { onUpdateEdge?.(contextMenu.edgeId, { reroutes: [] }); setContextMenu(null); }}
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px', width: '100%', padding: '5px 10px', background: 'transparent', border: 'none', borderRadius: '6px', cursor: 'pointer', color: '#fbbf24', fontFamily: 'system-ui, sans-serif', fontSize: '11px' }}
+                >
+                  <span style={{ fontSize: '13px' }}>⊘</span><span>Clear All Reroutes</span>
+                </button>
+              )}
               <div style={{ margin: '4px 6px', borderTop: '1px solid rgba(100,116,139,0.3)' }} />
               <button type="button"
                 onClick={() => { onDeleteEdge?.(contextMenu.edgeId); setContextMenu(null); }}
