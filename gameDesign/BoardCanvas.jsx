@@ -1382,19 +1382,15 @@ export default function BoardCanvas({
             })()}
           </svg>
 
-          {/* ── Edge drag handles (DOM overlay, two endpoints only — bezier routes itself) ── */}
+          {/* ── Edge drag handles (inside world-transform container — use raw SVG coords, no view transform) ── */}
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
-            const vp = (svgX, svgY) => ({ x: svgX * view.scale + view.x, y: svgY * view.scale + view.y });
-            const src = vp(el.srcPort.x, el.srcPort.y);
-            const tgt = vp(el.tgtPort.x, el.tgtPort.y);
             const BASE = { position: 'absolute', zIndex: 35, transform: 'translate(-50%,-50%)', userSelect: 'none' };
             return (
               <>
-                {/* Source endpoint handle — indigo hollow circle (matches source node output pin style) */}
                 <div data-edge-handle="true"
-                  style={{ ...BASE, left: src.x, top: src.y, width: 18, height: 18, borderRadius: '50%',
+                  style={{ ...BASE, left: el.srcPort.x, top: el.srcPort.y, width: 18, height: 18, borderRadius: '50%',
                     background: 'rgba(10,14,28,0.88)', border: '2.5px solid #818cf8',
                     boxShadow: '0 0 0 4px rgba(129,140,248,0.4), 0 2px 8px rgba(0,0,0,0.5)', cursor: 'grab' }}
                   title="Drag to reconnect source"
@@ -1404,9 +1400,8 @@ export default function BoardCanvas({
                     setEdgeDragPos(toBoardPoint(e.clientX, e.clientY));
                   }}
                 />
-                {/* Target endpoint handle — green solid circle (matches target node input pin style) */}
                 <div data-edge-handle="true"
-                  style={{ ...BASE, left: tgt.x, top: tgt.y, width: 18, height: 18, borderRadius: '50%',
+                  style={{ ...BASE, left: el.tgtPort.x, top: el.tgtPort.y, width: 18, height: 18, borderRadius: '50%',
                     background: '#34d399', border: '2.5px solid #a7f3d0',
                     boxShadow: '0 0 0 4px rgba(52,211,153,0.4), 0 2px 8px rgba(0,0,0,0.5)', cursor: 'grab' }}
                   title="Drag to reconnect target"
@@ -1420,20 +1415,18 @@ export default function BoardCanvas({
             );
           })()}
 
-          {/* ── Reroute waypoint balls (DOM overlays for reliable pointer events) ── */}
+          {/* ── Reroute waypoint balls (inside world-transform container — use raw SVG coords) ── */}
           {edgeLines.map((el) => {
             if (!el.reroutes || el.reroutes.length === 0) return null;
             const isSelected = selectedEdgeId === el.id;
             const edgeColor = EDGE_COLORS[el.relationType] || EDGE_COLOR_DEFAULT;
             return el.reroutes.map((rr, idx) => {
-              const vx = rr.x * view.scale + view.x;
-              const vy = rr.y * view.scale + view.y;
               return (
                 <div key={`${el.id}-rr-${idx}`}
                   data-reroute-handle="true"
                   title="Drag to reposition · Right-click to remove"
                   style={{
-                    position: 'absolute', left: vx, top: vy,
+                    position: 'absolute', left: rr.x, top: rr.y,
                     width: isSelected ? 16 : 12, height: isSelected ? 16 : 12,
                     borderRadius: '50%', transform: 'translate(-50%,-50%)',
                     background: isSelected ? edgeColor : 'rgba(10,14,28,0.9)',
