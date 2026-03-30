@@ -49,9 +49,9 @@
                            "id":  "gameDesign",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\gameDesign",
                            "defaultEnabled":  true,
-                           "version":  "2.5.0",
+                           "version":  "2.6.0",
                            "category":  "views",
-                           "description":  "Game Design Board v2.5: UE Blueprint-style left/right anchor pins, smooth bezier edges, drag-from-pin to connect, click edge to grab endpoints and reconnect.",
+                           "description":  "Game Design Board v2.6: Waypoint anchors on edges — click selected wire to add a diamond anchor, drag to reroute, right-click to remove. Multi-segment bezier routing through all anchors.",
                            "author":  "WB Games Studio",
                            "name":  "Game Design Studio",
                            "provides":  {
