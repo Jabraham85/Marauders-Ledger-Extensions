@@ -913,21 +913,30 @@ export default function BoardCanvas({
 
   // Insert a waypoint anchor into an edge at a board point or client coordinates
   const addEdgeAnchor = (edgeId, clientX, clientY, boardPoint = null) => {
-    const pt       = boardPoint || toBoardPoint(clientX, clientY);
+    const pt = boardPoint || toBoardPoint(clientX, clientY);
+    const currentEdge = (edges || []).find(ed => ed.id === edgeId);
+    if (!currentEdge) return;
+    const currentWps = currentEdge.waypoints || [];
+    const newWp = { id: `wp-${Date.now()}-${Math.round(Math.random() * 1e6)}`, x: pt.x, y: pt.y };
+
+    // Preferred insertion: nearest segment along rendered wire geometry
     const edgeLine = edgeLines.find(el => el.id === edgeId);
-    if (!edgeLine) return;
-    const clickCanvas = { x: pt.x + CANVAS_CENTER, y: pt.y + CANVAS_CENTER };
-    const allCanvas   = [
-      { x: edgeLine.srcPort.x, y: edgeLine.srcPort.y },
-      ...(edgeLine.waypoints || []),
-      { x: edgeLine.tgtPort.x, y: edgeLine.tgtPort.y },
-    ];
-    const insertIdx  = nearestSegmentInsertIndex(allCanvas, clickCanvas.x, clickCanvas.y);
-    const currentWps = (edges || []).find(ed => ed.id === edgeId)?.waypoints || [];
-    const wpIdx      = insertIdx - 1;
-    const newWp      = { id: `wp-${Date.now()}`, x: pt.x, y: pt.y };
-    const newWps     = [...currentWps.slice(0, wpIdx), newWp, ...currentWps.slice(wpIdx)];
-    onUpdateEdge?.(edgeId, { waypoints: newWps });
+    if (edgeLine) {
+      const clickCanvas = { x: pt.x + CANVAS_CENTER, y: pt.y + CANVAS_CENTER };
+      const allCanvas = [
+        { x: edgeLine.srcPort.x, y: edgeLine.srcPort.y },
+        ...(edgeLine.waypoints || []),
+        { x: edgeLine.tgtPort.x, y: edgeLine.tgtPort.y },
+      ];
+      const insertIdx = nearestSegmentInsertIndex(allCanvas, clickCanvas.x, clickCanvas.y);
+      const wpIdx = insertIdx - 1;
+      const newWps = [...currentWps.slice(0, wpIdx), newWp, ...currentWps.slice(wpIdx)];
+      onUpdateEdge?.(edgeId, { waypoints: newWps });
+      return;
+    }
+
+    // Fallback insertion: append waypoint so "Add Anchor" never silently no-ops
+    onUpdateEdge?.(edgeId, { waypoints: [...currentWps, newWp] });
   };
 
   const handleBackgroundMouseDown = (e) => {
@@ -1342,6 +1351,20 @@ export default function BoardCanvas({
                     markerStart={edge.isTwoWay ? `url(#gd-arrow-start-${typeKey})` : undefined}
                     style={{ pointerEvents: 'none', transition: 'stroke-width 120ms, stroke-opacity 120ms' }}
                   />
+                  {/* Always-visible waypoint balls so anchor creation is obvious */}
+                  {(edge.waypoints || []).map((wp) => (
+                    <circle
+                      key={`wp-dot-${edge.id}-${wp.id}`}
+                      cx={wp.x}
+                      cy={wp.y}
+                      r={4.5}
+                      fill={selectedEdgeId === edge.id ? '#a78bfa' : '#7c3aed'}
+                      fillOpacity={selectedEdgeId === edge.id ? 0.95 : 0.75}
+                      stroke={selectedEdgeId === edge.id ? '#ddd6fe' : '#c4b5fd'}
+                      strokeWidth={1.2}
+                      style={{ pointerEvents: 'none' }}
+                    />
+                  ))}
                   {/* Selected edge highlight glow */}
                   {selectedEdgeId === edge.id && (
                     <path d={edge.pathD} fill="none" stroke={edgeColor} strokeWidth={sw + 8} strokeOpacity={0.18} style={{ pointerEvents: 'none' }} />
@@ -1415,9 +1438,11 @@ export default function BoardCanvas({
           {selectedEdgeId && editingEdgeId !== selectedEdgeId && (() => {
             const el = edgeLines.find(e => e.id === selectedEdgeId);
             if (!el) return null;
+            const iz = getInteractionZoom();
             const vp = (svgX, svgY) => ({
-              x: svgX * view.scale + view.x,
-              y: svgY * view.scale + view.y,
+              // Normalize overlay position for host/UI zoom (100%+ Windows/WebView scaling)
+              x: (svgX * view.scale + view.x) / iz,
+              y: (svgY * view.scale + view.y) / iz,
             });
             const src = vp(el.srcPort.x, el.srcPort.y);
             const tgt = vp(el.tgtPort.x, el.tgtPort.y);

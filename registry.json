@@ -49,7 +49,7 @@
                            "id":  "gameDesign",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\gameDesign",
                            "defaultEnabled":  true,
-                           "version":  "2.6.4",
+                           "version":  "2.6.5",
                            "category":  "views",
                            "description":  "Game Design Board v2.6: Waypoint anchors on edges — click selected wire to add a diamond anchor, drag to reroute, right-click to remove. Multi-segment bezier routing through all anchors.",
                            "author":  "WB Games Studio",
