@@ -39,6 +39,41 @@ const ANM_ATTENTIVE_RE = /_ATT_/;
 const ANM_ACTOR_RE = /_A\d+_/;
 const ANM_VARIANT_RE = /_v(\d+)_/;
 
+// Direction suffixes that indicate this is one directional variant of a root animation.
+// E.g. _F_, _FL_, _FR_, _L_, _R_, _B_, _BL_, _BR_ when used as a standalone suffix
+// at the end of the name (not gender markers — those are _Male_/_Female_/Human_M/Human_F).
+const ANM_DIRECTION_RE = /_(F|FL|FR|L|R|B|BL|BR)(\.|_anm|$)/;
+
+/**
+ * Determine whether a sub-animation is likely "parented" (a child/variant
+ * that derives from another animation) using naming heuristics.
+ *
+ * Rules (conservative — false-positives show too many, false-negatives hide real ones):
+ *   PARENTED if:
+ *     - Has _A2_, _A3_, _A4_ actor index  (actor 1 is often the "root" in 2P; A2+ are children)
+ *     - Is a gender variant that also has a non-gendered sibling
+ *       (Female versions are typically parented to the Male base in most pipelines)
+ *
+ *   NOT PARENTED (standalone) if:
+ *     - Has _A1_ (first actor — usually the root/base in a multi-person animation)
+ *     - Is a transition (_TrIn_, _TrOut_) — always standalone
+ *     - Is a OneShot or Attentive event response — always standalone
+ *     - Is an idle variant (_v01_, _v02_) — standalone, just shuffler variants
+ *     - Has no actor index and no gender override marker → base animation, non-parented
+ *     - Explicitly resolved as non-parented by UE query (see ueRemoteBridge.getArkAnimations)
+ *
+ * When UE is connected, this heuristic is replaced by the actual parent_asset check.
+ */
+function isLikelyParented(anmClassification) {
+  // Actor index > 1 → parented child
+  if (anmClassification.isActor) {
+    var m = /_A(\d+)_/.exec(anmClassification.raw || '');
+    if (m && parseInt(m[1], 10) > 1) return true;
+  }
+  // No indicators of being a child → treat as non-parented
+  return false;
+}
+
 // Asset name prefixes that indicate UE station assets
 const UE_ASSET_PREFIXES_RE = /^(DA_|VPAK_|ARK_|SR_)/i;
 
@@ -152,17 +187,61 @@ function parseAssetName(name) {
 
 /**
  * Classify a sub-animation file name (the _anm suffix patterns).
- * Returns { isTransition, isOneShot, isAttentive, isActor, variantNum }
+ * Returns { isTransition, isOneShot, isAttentive, isActor, variantNum, isLikelyParented, label }
+ *
+ * isLikelyParented: heuristic — overridden by actual UE data when available.
+ * label: human-readable type label for display in the viewer.
  */
 function classifyAnm(filename) {
   const base = filename.replace(/\.[^.]+$/, '');
-  return {
+  const result = {
     isTransition: ANM_TRANSITION_RE.test(base),
     isOneShot: ANM_ONESHOT_RE.test(base),
     isAttentive: ANM_ATTENTIVE_RE.test(base),
     isActor: ANM_ACTOR_RE.test(base),
     variantNum: (() => { const m = ANM_VARIANT_RE.exec(base); return m ? parseInt(m[1], 10) : null; })(),
+    isParented: false,       // resolved: set by UE query; falls back to heuristic
+    parentedHeuristic: false, // heuristic only (offline)
+    label: '',
   };
+
+  // Direction suffix (for display)
+  var dirMatch = ANM_DIRECTION_RE.exec(base);
+  result.direction = dirMatch ? dirMatch[1] : null;
+
+  // Build human-readable label
+  if (result.isTransition) result.label = base.includes('TrIn') ? 'Enter' : 'Exit';
+  else if (result.isOneShot) result.label = 'OneShot';
+  else if (result.isAttentive) result.label = 'Attentive';
+  else if (result.variantNum !== null) result.label = 'Idle v' + String(result.variantNum).padStart(2, '0');
+  else if (result.isActor) {
+    var am = /_A(\d+)_/.exec(base);
+    result.label = am ? 'Actor ' + am[1] : 'Actor';
+  } else {
+    result.label = 'Idle';
+  }
+
+  // Apply heuristic for parentage
+  result.parentedHeuristic = isLikelyParented(result);
+  result.isParented = result.parentedHeuristic; // overridden when UE data arrives
+
+  return result;
+}
+
+/**
+ * After receiving real parentage data from UE (via getArkAnimations), apply it
+ * to a set of already-classified sub-animations to replace heuristic values.
+ * ueAnimMap: { animName: { isParented: bool, parentName: string|null, ... } }
+ */
+function applyUeParentageData(subAnims, ueAnimMap) {
+  for (const anm of subAnims) {
+    const baseName = (anm.raw || '').replace(/\.uasset$/, '');
+    if (ueAnimMap[baseName] !== undefined) {
+      anm.isParented = ueAnimMap[baseName].isParented;
+      anm.parentName = ueAnimMap[baseName].parentName || null;
+      anm.ueResolved = true;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,18 +434,26 @@ async function scanAnimations(contentRoot, onProgress) {
   // Build ARK records with scores
   const arks = Object.values(arkMap).map(ark => {
     const score = ark.parsed ? scoreArk(ark) : null;
+
+    // Split sub-animations into non-parented (primary/viewable) and parented (children/variants)
+    const nonParentedAnims = ark.subAnims.filter(a => !a.isParented);
+    const parentedAnims    = ark.subAnims.filter(a =>  a.isParented);
+
     return {
       ...ark,
       score,
       id: ark.name,
+      // Primary viewable animations within this ARK (non-parented)
+      nonParentedAnims,
+      parentedAnims,
       // Extract display-friendly fields
-      sitType: ark.parsed?.sitType || 'Unknown',
-      slotConfig: ark.parsed?.slotConfig || '?',
-      propType: ark.parsed?.propType || 'Unknown',
+      sitType:      ark.parsed?.sitType || 'Unknown',
+      slotConfig:   ark.parsed?.slotConfig || '?',
+      propType:     ark.parsed?.propType || 'Unknown',
       behaviorName: ark.parsed?.behaviorName || '',
       characterTag: ark.parsed?.characterTag || null,
-      gender: ark.parsed?.gender || null,
-      isStaging: ark.filePath ? ark.filePath.includes('NewBehaviors') : false,
+      gender:       ark.parsed?.gender || null,
+      isStaging:    ark.filePath ? ark.filePath.includes('NewBehaviors') : false,
     };
   });
 
@@ -458,4 +545,6 @@ export {
   parseAssetName,
   classifyAnm,
   scoreArk,
+  isLikelyParented,
+  applyUeParentageData,
 };

@@ -77,6 +77,105 @@ if smc:
 print('ok')
 `.trim(),
 
+  /**
+   * Query a single ARK Data Asset and return all its animation entries
+   * with real parent_asset information.
+   * Returns array of { name, path, isParented, parentName }
+   */
+  getArkAnimations: (arkAssetPath) => `
+import unreal, json
+result = []
+ark = unreal.load_asset('${arkAssetPath}')
+if not ark:
+    print(json.dumps({'error': 'ARK not found: ${arkAssetPath}'}))
+else:
+    # Try common property names for animation collections in Data Assets
+    anim_entries = []
+    for prop in ['animations', 'animation_entries', 'anim_list', 'entries', 'anims']:
+        try:
+            val = ark.get_editor_property(prop)
+            if val:
+                anim_entries = list(val)
+                break
+        except:
+            pass
+    for entry in anim_entries:
+        anim = None
+        for aprop in ['animation', 'anim_sequence', 'anim', 'sequence']:
+            try:
+                anim = entry.get_editor_property(aprop)
+                if anim:
+                    break
+            except:
+                pass
+        if not anim:
+            continue
+        parent = None
+        try:
+            parent = anim.get_editor_property('parent_asset')
+        except:
+            pass
+        result.append({
+            'name': str(anim.get_fname()),
+            'path': str(anim.get_path_name()),
+            'isParented': parent is not None,
+            'parentName': str(parent.get_fname()) if parent else None,
+        })
+    print(json.dumps(result))
+`.trim(),
+
+  /**
+   * Query all ARK Data Assets found in a given path and return their
+   * animation entries with parentage info. Used for bulk offline->UE enrichment.
+   */
+  getAllArkAnimations: (contentPath) => `
+import unreal, json
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+results = {}
+# Find all assets under the Stations/ARK_Files path
+all_assets = ar.get_assets_by_path('${contentPath.replace(/\\/g, '/')}', True)
+for asset_data in all_assets:
+    name = str(asset_data.asset_name)
+    if not name.startswith('ARK_Station'):
+        continue
+    ark = unreal.load_asset(str(asset_data.object_path))
+    if not ark:
+        continue
+    anim_entries = []
+    for prop in ['animations', 'animation_entries', 'anim_list', 'entries', 'anims']:
+        try:
+            val = ark.get_editor_property(prop)
+            if val:
+                anim_entries = list(val)
+                break
+        except:
+            pass
+    ark_anims = []
+    for entry in anim_entries:
+        anim = None
+        for aprop in ['animation', 'anim_sequence', 'anim', 'sequence']:
+            try:
+                anim = entry.get_editor_property(aprop)
+                if anim: break
+            except:
+                pass
+        if not anim:
+            continue
+        parent = None
+        try:
+            parent = anim.get_editor_property('parent_asset')
+        except:
+            pass
+        ark_anims.append({
+            'name': str(anim.get_fname()),
+            'path': str(anim.get_path_name()),
+            'isParented': parent is not None,
+            'parentName': str(parent.get_fname()) if parent else None,
+        })
+    results[name] = ark_anims
+print(json.dumps(results))
+`.trim(),
+
   /** Stop playback by destroying preview actor */
   destroyPreviewActor: (label) => `
 import unreal
@@ -382,6 +481,25 @@ class UERemoteBridge {
 
   async listAnimationsFromUE() {
     return this.executePythonJson(PY.listAnimSequences());
+  }
+
+  /**
+   * Get real parentage data for all animations in a single ARK asset.
+   * Returns array of { name, path, isParented, parentName }
+   */
+  async getArkAnimations(arkAssetPath) {
+    return this.executePythonJson(PY.getArkAnimations(arkAssetPath));
+  }
+
+  /**
+   * Bulk-fetch parentage data for all ARK assets under a content path.
+   * Returns { arkName: [ { name, path, isParented, parentName } ] }
+   */
+  async getAllArkAnimations(contentPath) {
+    const ueContentPath = (contentPath || '')
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\//, '/Game/');
+    return this.executePythonJson(PY.getAllArkAnimations(ueContentPath));
   }
 
   async getAnimMetadata(assetPath) {
