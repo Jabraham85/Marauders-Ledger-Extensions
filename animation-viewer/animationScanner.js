@@ -428,10 +428,19 @@ async function scanAnimations(contentRoot, onProgress) {
     arkAssetFiles = await listFilesRecursive(stationsPath);
   }
 
-  // Filter to .uasset files that look like ARK / DA / VPAK assets
-  const arkDataFiles = arkAssetFiles.filter(f =>
-    (f.name || '').endsWith('.uasset') && UE_ASSET_PREFIXES_RE.test(f.name || '')
-  );
+  // Filter to .uasset files that look like ARK / DA / VPAK assets.
+  // Skip schema/category/template/TEMP noise that is not a real station ARK.
+  const JUNK_PATTERNS = [
+    /^ARK_Category/i, /^ARK_Schema/i, /TEMPLATE/i,
+    /_TEMP\b/i, /-TEMP\b/i, /^ARK_InteractionType_/i,
+    /^ARK_Category_/, /^ARK_Schema_/,
+  ];
+  const isJunk = (name) => JUNK_PATTERNS.some(re => re.test(name));
+
+  const arkDataFiles = arkAssetFiles.filter(f => {
+    const n = f.name || '';
+    return n.endsWith('.uasset') && UE_ASSET_PREFIXES_RE.test(n) && !isJunk(n);
+  });
 
   progress(`Found ${arkDataFiles.length} ARK data assets, parsing…`, 20);
 
@@ -642,6 +651,117 @@ async function scanVideoFolder(folderPath) {
   return entries.filter(e => !e.is_dir && /\.(mp4|webm|mov|avi)$/i.test(e.name || ''));
 }
 
+// ---------------------------------------------------------------------------
+// Slot ordering for sequencing Entry → Idles → Exit
+// ---------------------------------------------------------------------------
+
+const SLOT_ORDER = {
+  entry: 0, trin: 0, 'transition in': 0,
+  idle: 5,
+  exit: 10, trout: 10, 'transition out': 10,
+};
+
+function slotSortKey(slotStr) {
+  const s = (slotStr || '').toLowerCase().replace(/[^a-z]/g, '');
+  for (const [k, v] of Object.entries(SLOT_ORDER)) {
+    if (s.includes(k)) return v;
+  }
+  return 5; // default to idle-priority
+}
+
+/**
+ * Take the raw result from `bridge.getArksByCategory()` and apply the
+ * connection data to the ARK records already in a scan result.
+ *
+ * Each UE ARK record looks like:
+ *   { name: 'ARK_Station_...', package: '/Game/...', connections: [{slot, name, path}] }
+ *
+ * The connections are mapped to `nonParentedAnims` in the same format that
+ * the rest of the UI expects.  Any ARK not found in the UE data keeps its
+ * existing (filesystem-derived) sub-animations.
+ *
+ * Also merges ARKs that exist in UE data but not in the filesystem scan
+ * (e.g. freshly-created assets not yet saved to disk).
+ *
+ * @param {Array}  arks     - array from scanAnimations().arks (mutated in-place)
+ * @param {Array}  ueData   - array from bridge.getArksByCategory()
+ * @returns {Array}  updated arks array
+ */
+function applyArkConnectionsData(arks, ueData) {
+  if (!Array.isArray(ueData) || !ueData.length) return arks;
+
+  // Build a map from ark name → UE record for fast lookup
+  const ueMap = {};
+  for (const rec of ueData) {
+    if (rec && rec.name) ueMap[rec.name] = rec;
+  }
+
+  // Apply to existing ARK records
+  for (const ark of arks) {
+    const ueRec = ueMap[ark.name];
+    if (!ueRec) continue;
+
+    // Sort connections: Entry first, then Idles, then Exit
+    const sortedConns = [...(ueRec.connections || [])].sort(
+      (a, b) => slotSortKey(a.slot) - slotSortKey(b.slot)
+    );
+
+    // Map each connection to the anm classification shape the UI expects
+    const connectedAnims = sortedConns.map((c, idx) => {
+      const cl = classifyAnm(c.name);
+      return {
+        ...cl,
+        raw: c.name,
+        filePath: null,
+        uePath: c.path,
+        slot: c.slot,
+        slotIndex: idx,
+        isParented: false,        // connections are always non-parented (they ARE the ARK)
+        isUeConnection: true,
+      };
+    });
+
+    ark.nonParentedAnims = connectedAnims;
+    ark.parentedAnims    = [];    // connections don't have parented children from this query
+    ark.subAnims         = connectedAnims;
+    ark.ueResolved       = true;
+    ark.uePackage        = ueRec.package;
+
+    // Remove from map so we can find new-in-UE ARKs below
+    delete ueMap[ark.name];
+  }
+
+  // Merge ARKs that exist in UE but were not found in the filesystem scan
+  for (const [name, ueRec] of Object.entries(ueMap)) {
+    const parsed = parseAssetName(name);
+    const stationType = parsed?.stationType || 'Unknown';
+    const sortedConns = [...(ueRec.connections || [])].sort(
+      (a, b) => slotSortKey(a.slot) - slotSortKey(b.slot)
+    );
+    const connectedAnims = sortedConns.map((c, idx) => {
+      const cl = classifyAnm(c.name);
+      return { ...cl, raw: c.name, filePath: null, uePath: c.path, slot: c.slot, slotIndex: idx, isParented: false, isUeConnection: true };
+    });
+    arks.push({
+      name, id: name, parsed, filePath: null,
+      subAnims: connectedAnims,
+      nonParentedAnims: connectedAnims,
+      parentedAnims: [],
+      stationType, category: stationTypeCategory(stationType),
+      slotConfig:   parsed?.slotConfig || '?',
+      propType:     parsed?.propType   || '',
+      behaviorName: parsed?.behaviorName || '',
+      characterTag: parsed?.characterTag || null,
+      gender:       parsed?.gender || null,
+      isStaging: false, ueResolved: true, uePackage: ueRec.package,
+      score: null,
+      get sitType() { return this.stationType; },
+    });
+  }
+
+  return arks;
+}
+
 export {
   scanAnimations,
   scanVideoFolder,
@@ -652,6 +772,7 @@ export {
   scoreArk,
   isLikelyParented,
   applyUeParentageData,
+  applyArkConnectionsData,
   stationTypeCategory,
   STATION_TYPES_SIT,
   STATION_TYPES_STAND,

@@ -2,7 +2,7 @@ import React, {
   useState, useEffect, useRef, useCallback, useMemo, memo,
 } from 'react';
 import { useTheme, W } from '../theme/ThemeProvider';
-import { scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData, stationTypeCategory } from './animationScanner.js';
+import { scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData, applyArkConnectionsData, stationTypeCategory } from './animationScanner.js';
 import { UERemoteBridge } from './ueRemoteBridge.js';
 import { UEExportManager } from './ueExportManager.js';
 
@@ -19,6 +19,11 @@ var CONFIG_DEFAULTS = {
   autoFetchParentage: false,
   exportResolution: '1920x1080',
   filenamePattern: '{AnimName}',
+  // ARK category filter — only ARKs referencing this category asset will be shown
+  // Set this to your project's ARK_Category data asset UE path
+  arkCategoryPath: '/Game/Gameplay/Stations/ARK_Files/ARK_Category/ARK_Category_Stations_Generic',
+  // UE path for the ARK_Files folder (used in the Python query)
+  arkFilesUEPath: '/Game/Gameplay/Stations/ARK_Files',
   // Female default: Poppy Sweeting (F_MED_NRW)
   skeletonPathFemale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_f_med_nrw_rig',
   // Male default: generic male student (M_MED_NRW) — same build as Garreth Weasley
@@ -216,8 +221,14 @@ var AnimEntryRow = memo(function AnimEntryRow({
         borderLeft: selected ? '3px solid #3b82f6' : '3px solid transparent',
       }}
     >
-      {/* Animation type pill */}
-      <Pill label={anm.label || 'Anim'} color={color} />
+      {/* Slot label (Entry / Exit / Idle) — only for UE connection-sourced anims */}
+      {anm.isUeConnection && anm.slot
+        ? <Pill label={anm.slot} color={
+            /entry|trin/i.test(anm.slot) ? '#34d399' :
+            /exit|trout/i.test(anm.slot) ? '#f87171' : '#60a5fa'
+          } />
+        : <Pill label={anm.label || 'Anim'} color={color} />
+      }
       {anm.direction && <Pill label={anm.direction} color="#64748b" />}
 
       {/* Name */}
@@ -225,10 +236,14 @@ var AnimEntryRow = memo(function AnimEntryRow({
         <div style={{ fontSize: 11, color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {anm.raw || anm.filePath?.split('\\').pop() || ''}
         </div>
+        {anm.uePath && <div style={{ fontSize: 9, color: '#475569', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{anm.uePath}</div>}
       </div>
 
-      {/* UE-resolved parentage badge */}
-      {ueResolved && <Pill label={anm.isParented ? 'Child' : 'Root'} color={anm.isParented ? '#64748b' : '#4ade80'} title={anm.isParented ? 'Parented to: ' + (anm.parentName || 'unknown') : 'Non-parented (standalone)'} />}
+      {/* UE-resolved badge */}
+      {anm.isUeConnection
+        ? <Pill label="UE" color="#a78bfa" title="Connection data sourced from UE" />
+        : ueResolved && <Pill label={anm.isParented ? 'Child' : 'Root'} color={anm.isParented ? '#64748b' : '#4ade80'} title={anm.isParented ? 'Parented to: ' + (anm.parentName || 'unknown') : 'Non-parented (standalone)'} />
+      }
 
       {/* Video available */}
       {hasVideo && <span title="Video export matched" style={{ color: '#4ade80', fontSize: 11 }}>▶</span>}
@@ -297,14 +312,22 @@ var ArkGroupRow = memo(function ArkGroupRow({
       </div>
 
       {/* Counts */}
-      <span title={nonParentedCount + ' non-parented (standalone) animations'} style={{ fontSize: 10, color: '#4ade80', fontWeight: 700, background: '#0f2a1a', padding: '1px 6px', borderRadius: 4 }}>
-        {nonParentedCount} root
-      </span>
-      {parentedCount > 0 && (
+      {ark.ueResolved
+        ? <span title={nonParentedCount + ' connections from UE (Entry + Idles + Exit)'} style={{ fontSize: 10, color: '#a78bfa', fontWeight: 700, background: '#1e1044', padding: '1px 6px', borderRadius: 4 }}>
+            {nonParentedCount} conn
+          </span>
+        : <span title={nonParentedCount + ' non-parented (standalone) animations'} style={{ fontSize: 10, color: '#4ade80', fontWeight: 700, background: '#0f2a1a', padding: '1px 6px', borderRadius: 4 }}>
+            {nonParentedCount} root
+          </span>
+      }
+      {!ark.ueResolved && parentedCount > 0 && (
         <span title={parentedCount + ' parented (child) animations'} style={{ fontSize: 10, color: '#64748b', background: '#0f172a', padding: '1px 6px', borderRadius: 4 }}>
           {parentedCount} child
         </span>
       )}
+
+      {/* UE resolved badge */}
+      {ark.ueResolved && <span title="Connections loaded from UE" style={{ fontSize: 9, color: '#a78bfa', border: '1px solid #7c3aed55', padding: '1px 5px', borderRadius: 3 }}>UE ✓</span>}
 
       {/* Score */}
       <ScoreBadge score={ark.score} />
@@ -314,14 +337,14 @@ var ArkGroupRow = memo(function ArkGroupRow({
 
       {/* Group actions */}
       <div style={{ display: 'flex', gap: 3 }} onClick={function(e) { e.stopPropagation(); }}>
-        <button onClick={onAddAllToSeq} title="Add all root anims to sequence"
+        <button onClick={onAddAllToSeq} title="Add all connections/root anims to sequence"
           style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5', background: '#1e1b4b', color: '#a5b4fc', cursor: 'pointer' }}>+All Seq</button>
         {ueConnected && !ueResolved && (
           <button onClick={onRefreshParentage} title="Fetch real parentage data from UE"
             style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #0e7490', background: '#0c2233', color: '#38bdf8', cursor: 'pointer' }}>⟳ UE</button>
         )}
         <button onClick={onExportAll} disabled={!ueConnected}
-          title={ueConnected ? 'Export all root anims to MP4' : 'Requires UE connection'}
+          title={ueConnected ? 'Export all connections to MP4' : 'Requires UE connection'}
           style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5',
             background: ueConnected ? '#1e1b4b' : '#1e293b', color: ueConnected ? '#a5b4fc' : '#475569',
             cursor: ueConnected ? 'pointer' : 'not-allowed' }}>Export All</button>
@@ -409,8 +432,28 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) 
       <div style={{ fontSize: 16, fontWeight: 700, color: '#e2e8f0', marginBottom: 20 }}><W k="Animation Viewer Settings" /></div>
 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Project Paths</div>
-      {row('UE Content Root', 'contentRoot', 'text', 'D:\\Sundance\\Content', 'Folder containing your UE project Content directory')}
+      {row('UE Content Root', 'contentRoot', 'text', 'D:\\sun-dev\\Sundance\\Content', 'Folder containing your UE project Content directory (used for offline filesystem scan)')}
       {row('Video Exports Folder', 'videoExportsPath', 'text', 'D:\\AnimExports', 'Folder where .mp4 exports are saved or will be saved')}
+
+      <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, marginTop: 24, textTransform: 'uppercase', letterSpacing: '0.08em' }}>ARK Category Filter</div>
+      <div style={{ padding: 12, borderRadius: 6, background: '#1a2035', border: '1px solid #334155', marginBottom: 16 }}>
+        <div style={{ fontSize: 11, color: '#94a3b8', marginBottom: 10, lineHeight: 1.5 }}>
+          When UE is connected, only ARKs whose <strong style={{ color: '#60a5fa' }}>Category</strong> property references
+          this data asset are shown. Set this to your project's ARK_Category asset path.
+        </div>
+        {row('ARK Category (UE path)', 'arkCategoryPath', 'text',
+          '/Game/Gameplay/Stations/ARK_Files/ARK_Category/ARK_Category_Stations_Generic',
+          'Full UE content path to the ARK_Category data asset (e.g. ARK_Category_Stations_Generic)')}
+        {row('ARK Files Folder (UE path)', 'arkFilesUEPath', 'text',
+          '/Game/Gameplay/Stations/ARK_Files',
+          'UE content path where ARK data assets live — scanned for the category query')}
+        <button onClick={function() {
+          update('arkCategoryPath', CONFIG_DEFAULTS.arkCategoryPath);
+          update('arkFilesUEPath',  CONFIG_DEFAULTS.arkFilesUEPath);
+        }} style={{ padding: '4px 10px', fontSize: 11, borderRadius: 4, border: '1px solid #334155', background: 'none', color: '#64748b', cursor: 'pointer' }}>
+          Reset to defaults
+        </button>
+      </div>
 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, marginTop: 24, textTransform: 'uppercase', letterSpacing: '0.08em' }}>UE Remote Control</div>
       {row('Host', 'rcHost', 'text', 'localhost', 'Hostname/IP of the machine running UE editor')}
@@ -621,12 +664,32 @@ export default function AnimationViewerView() {
         setVideoMap(matched);
       }
 
-      // If UE connected and auto-fetch enabled, get real parentage data
+      // If UE is connected, fetch real ARK connections (Entry/Exit/Idle slots)
+      // filtered by the configured ARK category. This is the authoritative source
+      // for non-parented animations — it bypasses the unreliable filename matching.
       if (bridgeRef.current && bridgeRef.current.isConnected) {
-        var ueData = await bridgeRef.current.listAnimationsFromUE();
-        if (Array.isArray(ueData)) setUeAssets(ueData);
-        if (config.autoFetchParentage) {
-          await fetchAllParentage(result);
+        try {
+          setScanProgress('Fetching ARK connections from UE…');
+          var categoryPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
+          var arkFilesPath = config.arkFilesUEPath  || CONFIG_DEFAULTS.arkFilesUEPath;
+          var ueArkData = await bridgeRef.current.getArksByCategory(categoryPath, arkFilesPath);
+          if (Array.isArray(ueArkData) && ueArkData.length > 0) {
+            applyArkConnectionsData(result.arks, ueArkData);
+            // Mark all UE-resolved ARKs
+            var resolvedMap = {};
+            for (var ark of result.arks) {
+              if (ark.ueResolved) resolvedMap[ark.id] = true;
+            }
+            setUeResolvedArks(resolvedMap);
+            // Force catalog re-render
+            setScanResult({ ...result, arks: [...result.arks] });
+          } else if (config.autoFetchParentage) {
+            // Fallback: use old parentage-only path
+            await fetchAllParentage(result);
+          }
+        } catch (ueErr) {
+          console.warn('[AnimViewer] UE connections fetch failed:', ueErr);
+          setScanError('UE connections: ' + String(ueErr.message || ueErr));
         }
       }
     } catch (err) {

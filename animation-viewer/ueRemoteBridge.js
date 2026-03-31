@@ -180,6 +180,113 @@ for asset_data in all_assets:
 print(json.dumps(results))
 `.trim(),
 
+  /**
+   * Query all ARK_Station_ data assets under arkFilesPath, filter to those
+   * whose Category property references categoryPath, and return each ARK's
+   * connection slots (Entry, Exit, Idle 1–N) with the actual anim paths.
+   *
+   * Returns array of:
+   *   { name, package, connections: [{ slot, name, path }] }
+   *
+   * 'slot' will be a string like "Entry", "Exit", "Idle", or a slot-type enum
+   * value — exact value depends on the project's Data Asset class.
+   */
+  getArksByCategory: (categoryPath, arkFilesPath) => `
+import unreal, json
+
+CATEGORY_PATH = '${categoryPath}'
+ARK_FILES_PATH = '${arkFilesPath}'
+
+# Load category asset (used to filter ARKs by their Category property)
+cat_asset = None
+if CATEGORY_PATH:
+    try:
+        cat_asset = unreal.load_asset(CATEGORY_PATH)
+    except:
+        pass
+
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+all_assets = ar.get_assets_by_path(ARK_FILES_PATH, True)
+
+JUNK = ('ARK_Category', 'ARK_Schema', 'TEMPLATE', '_TEMP', 'ARK_InteractionType')
+
+result = []
+for asset_data in all_assets:
+    name = str(asset_data.asset_name)
+    # Only process ARK_Station_ data assets; skip schema/category/template
+    if not name.startswith('ARK_Station_'):
+        continue
+    if any(j in name for j in JUNK):
+        continue
+
+    pkg = str(asset_data.package_name)
+    ark = unreal.load_asset(pkg + '.' + name)
+    if not ark:
+        continue
+
+    # Filter by category if we loaded the category asset
+    if cat_asset is not None:
+        try:
+            ark_cat = ark.get_editor_property('category')
+            if ark_cat != cat_asset:
+                continue
+        except:
+            pass  # Can't read category — include it anyway
+
+    # Read connection slots (property name varies by project's Data Asset class)
+    connections = []
+    conns_raw = None
+    for prop in ['connections', 'Connections', 'animation_connections', 'anim_connections', 'entries', 'animConnections']:
+        try:
+            val = ark.get_editor_property(prop)
+            if val is not None:
+                conns_raw = list(val)
+                break
+        except:
+            pass
+
+    for conn in (conns_raw or []):
+        # Get slot type label
+        slot = 'Idle'
+        for sp in ['slot_type', 'slot', 'SlotType', 'connection_type', 'tag', 'type']:
+            try:
+                v = conn.get_editor_property(sp)
+                if v is not None:
+                    slot = str(v)
+                    break
+            except:
+                pass
+
+        # Get the anim reference
+        anim = None
+        for ap in ['animation', 'anim_sequence', 'anim', 'Animation', 'Anim', 'anim_asset']:
+            try:
+                v = conn.get_editor_property(ap)
+                if v is not None:
+                    anim = v
+                    break
+            except:
+                pass
+
+        if anim:
+            try:
+                connections.append({
+                    'slot': slot,
+                    'name': str(anim.get_fname()),
+                    'path': str(anim.get_path_name()),
+                })
+            except:
+                pass
+
+    result.append({
+        'name': name,
+        'package': pkg,
+        'connections': connections,
+    })
+
+print(json.dumps(result))
+`.trim(),
+
   /** Stop playback by destroying preview actor */
   destroyPreviewActor: (label) => `
 import unreal
@@ -609,6 +716,18 @@ class UERemoteBridge {
       .replace(/\\/g, '/')
       .replace(/^[A-Za-z]:\//, '/Game/');
     return this.executePythonJson(PY.getAllArkAnimations(ueContentPath));
+  }
+
+  /**
+   * Get all ARK_Station_ data assets filtered by the given category asset path.
+   * For each ARK, returns its connection slots (Entry, Exit, Idle 1–N).
+   *
+   * @param {string} categoryPath  UE path e.g. /Game/Gameplay/Stations/ARK_Files/ARK_Category/ARK_Category_Stations_Generic
+   * @param {string} arkFilesPath  UE path e.g. /Game/Gameplay/Stations/ARK_Files
+   * @returns {Array<{name, package, connections}>}
+   */
+  async getArksByCategory(categoryPath, arkFilesPath) {
+    return this.executePythonJson(PY.getArksByCategory(categoryPath, arkFilesPath));
   }
 
   async getAnimMetadata(assetPath) {
