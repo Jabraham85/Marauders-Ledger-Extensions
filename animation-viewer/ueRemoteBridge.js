@@ -191,7 +191,7 @@ _result = json.dumps(results)
    * value — exact value depends on the project's Data Asset class.
    */
   getArksByCategory: (categoryPath, arkFilesPath) => `
-import unreal, json
+import unreal, json, re
 
 CATEGORY_PATH = '${categoryPath}'
 ARK_FILES_PATH = '${arkFilesPath}'
@@ -209,70 +209,71 @@ try:
 except:
     pass
 
-# ── Step 1: Auto-discover ArkEditorConnection property names from the first
-#            ARK that has connections.  dir() on a UE Python struct gives us
-#            the real attribute list; we then verify with get_editor_property.
+# ── Parse an ArkEditorConnection using export_text() ─────────────────────────
+# dir() on UE Python structs only returns methods (export_text, to_tuple, etc.)
+# not data fields.  export_text() serialises the struct to a string like:
+#   (ConnectionType=EArkConnectionType::TrIn,AnimSequence=AnimSequence'/Game/...')
+# which we can parse without knowing field names.
 # ─────────────────────────────────────────────────────────────────────────────
-CONN_PROPS = ['connections', 'Connections']
-SLOT_FALLBACK = ['slot_type','slot','SlotType','connection_type','tag','type','Type',
-                 'entry_type','EntryType','anim_type','AnimType','ark_slot','ArkSlot',
-                 'connectionType','ConnectionType','connection_slot','ConnectionSlot']
-ANIM_FALLBACK = ['animation','anim_sequence','anim','Animation','AnimSequence',
-                 'anim_ref','AnimRef','sequence','Sequence','animation_sequence',
-                 'AnimationSequence','anim_asset','AnimAsset','ark_anim','ArkAnim']
-
-_slot_prop = None
-_anim_prop = None
-
-for probe in ark_assets[:20]:
+def _parse_conn(conn):
+    """Return (slot_str, anim_name, anim_path) from a connection export_text."""
+    slot = 'Idle'
+    anim_name = None
+    anim_path = None
     try:
-        pa = unreal.load_asset(str(probe.package_name) + '.' + str(probe.asset_name))
-        if not pa:
-            continue
-        pc = None
-        for cp in CONN_PROPS:
-            try:
-                v = pa.get_editor_property(cp)
-                if v:
-                    pc = list(v)
-                    break
-            except:
-                pass
-        if not pc:
-            continue
-        fc = pc[0]
-        # Collect candidate attr names: dir() + hardcoded fallbacks
-        try:
-            cands = [a for a in dir(fc) if not a.startswith('_')]
-        except:
-            cands = []
-        cands = cands + SLOT_FALLBACK + ANIM_FALLBACK
-        for attr in cands:
-            if _slot_prop and _anim_prop:
-                break
-            try:
-                v = fc.get_editor_property(attr)
-                if v is None:
-                    continue
-                t = type(v).__name__
-                vs = str(v)
-                # Slot: looks like an enum (short string with Entry/Exit/Idle
-                # or an integer index, or a type name without path separators)
-                if not _slot_prop and t in ('int','str','EArkConnectionType') or \
-                   not _slot_prop and any(kw in vs for kw in ['Entry','Exit','Idle','TrIn','TrOut','OneShot','Attentive']):
-                    _slot_prop = attr
-                # Anim: UE asset object with get_path_name
-                if not _anim_prop and hasattr(v, 'get_path_name') and hasattr(v, 'get_fname'):
-                    _anim_prop = attr
-            except:
-                pass
-        if _slot_prop or _anim_prop:
-            break
+        raw = conn.export_text().strip()
+        # Strip outer parens
+        if raw.startswith('(') and raw.endswith(')'):
+            raw = raw[1:-1]
+
+        # Split into Key=Value pairs respecting nested parens and quotes
+        pairs = {}
+        depth = 0
+        in_quote = False
+        key_buf, val_buf, in_key = '', '', True
+        for ch in raw + ',':
+            if ch == "'" and not in_key:
+                in_quote = not in_quote
+                val_buf += ch
+            elif in_quote:
+                val_buf += ch
+            elif ch == '(' and not in_key:
+                depth += 1; val_buf += ch
+            elif ch == ')' and not in_key:
+                depth -= 1; val_buf += ch
+            elif ch == '=' and in_key:
+                in_key = False; val_buf = ''
+            elif ch == ',' and depth == 0 and not in_quote and not in_key:
+                pairs[key_buf.strip()] = val_buf.strip()
+                key_buf, val_buf, in_key = '', '', True
+            else:
+                if in_key: key_buf += ch
+                else: val_buf += ch
+
+        for k, v in pairs.items():
+            kl = k.lower()
+            # ── Slot / connection type ──────────────────────────────────────
+            # Values look like 'EArkConnectionType::TrIn' or just 'TrIn' or '1'
+            if any(kw in kl for kw in ('type', 'slot', 'connection')):
+                sv = (v.split('::')[-1] if '::' in v else v).strip().strip("'")
+                if sv and '/' not in sv and len(sv) < 60:
+                    slot = sv
+            # ── Animation asset path ────────────────────────────────────────
+            # Values look like: AnimSequence'/Game/.../Name.Name'
+            # or just '/Game/.../Name.Name'
+            pm = re.search(r"'(/Game/[^']+)'", v)
+            if not pm:
+                pm = re.search(r'"(/Game/[^"]+)"', v)
+            if pm:
+                anim_path = pm.group(1)
+                # Path is often /Folder/Name.Name — asset name is after last '/'
+                last_seg = anim_path.split('/')[-1]
+                anim_name = last_seg.split('.')[0] if '.' in last_seg else last_seg
     except:
         pass
+    return slot, anim_name, anim_path
 
-# ── Step 2: Process all ARKs using the discovered (or fallback) property names
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Process all ARKs ─────────────────────────────────────────────────────────
 result = []
 for asset_data in ark_assets:
     name = str(asset_data.asset_name)
@@ -281,7 +282,6 @@ for asset_data in ark_assets:
     if not ark:
         continue
 
-    # Optional category filter
     if cat_asset is not None:
         try:
             if ark.get_editor_property('category') != cat_asset:
@@ -289,9 +289,8 @@ for asset_data in ark_assets:
         except:
             pass
 
-    # Get connection list
     conns_raw = None
-    for cp in CONN_PROPS:
+    for cp in ('connections', 'Connections'):
         try:
             v = ark.get_editor_property(cp)
             if v is not None:
@@ -302,39 +301,9 @@ for asset_data in ark_assets:
 
     connections = []
     for conn in (conns_raw or []):
-        # ── Slot ──
-        slot = 'Idle'
-        candidates = ([_slot_prop] if _slot_prop else []) + SLOT_FALLBACK
-        for sp in candidates:
-            try:
-                v = conn.get_editor_property(sp)
-                if v is not None:
-                    slot = str(v)
-                    break
-            except:
-                pass
-
-        # ── Animation asset ──
-        anim = None
-        acandidates = ([_anim_prop] if _anim_prop else []) + ANIM_FALLBACK
-        for ap in acandidates:
-            try:
-                v = conn.get_editor_property(ap)
-                if v is not None and hasattr(v, 'get_path_name'):
-                    anim = v
-                    break
-            except:
-                pass
-
-        if anim:
-            try:
-                connections.append({
-                    'slot': slot,
-                    'name': str(anim.get_fname()),
-                    'path': str(anim.get_path_name()),
-                })
-            except:
-                pass
+        slot, anim_name, anim_path = _parse_conn(conn)
+        if anim_path:
+            connections.append({'slot': slot, 'name': anim_name or '', 'path': anim_path})
 
     result.append({'name': name, 'package': pkg, 'connections': connections})
 
@@ -423,30 +392,23 @@ else:
             if conns:
                 conn = conns[0]
                 result['conn_class'] = str(type(conn).__name__)
-                # Use dir() to list all Python-visible attributes on this struct
+                # export_text() is the reliable way to read UE struct fields.
+                # dir() only returns methods (assign, cast, export_text, etc.)
+                # not the actual data properties, so get_editor_property on
+                # dir() results always returns nothing.
                 try:
-                    all_attrs = [a for a in dir(conn) if not a.startswith('_')]
-                    result['dir_attrs'] = all_attrs
+                    result['export_text'] = conn.export_text()
+                except Exception as ete:
+                    result['export_text_error'] = str(ete)
+                try:
+                    result['to_tuple'] = str(conn.to_tuple())[:500]
+                except Exception as te:
+                    result['to_tuple_error'] = str(te)
+                # Still show dir() for reference
+                try:
+                    result['dir_attrs'] = [a for a in dir(conn) if not a.startswith('_')]
                 except Exception as de:
-                    all_attrs = []
                     result['dir_error'] = str(de)
-                # Try get_editor_property on each discovered attribute
-                found_props = {}
-                for attr in all_attrs:
-                    try:
-                        v = conn.get_editor_property(attr)
-                        if v is None:
-                            continue
-                        t = type(v).__name__
-                        has_path = hasattr(v, 'get_path_name')
-                        try:
-                            vstr = str(v)[:200]
-                        except:
-                            vstr = '(unserializable)'
-                        found_props[attr] = {'type': t, 'has_asset_path': has_path, 'value': vstr}
-                    except:
-                        pass
-                result['found_props'] = found_props
         except Exception as e:
             result['error'] = str(e)
 _result = json.dumps(result)
