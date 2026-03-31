@@ -975,6 +975,14 @@ export default function AnimationViewerView() {
       'ARK property inspection (find connections field)',
       PY.inspectArkProperties(arkPath)
     );
+
+    // Test 5: DEEP INSPECT the first ArkEditorConnection struct using dir().
+    // This tells us the exact slot-type and animation property names to use in
+    // getArksByCategory. Run this when connections are found but all show 0 anims.
+    await runDebugScript(
+      'ArkEditorConnection props via dir() — slot & anim field names',
+      PY.inspectConnectionProperties(arkPath)
+    );
   }
 
   // -------------------------------------------------------------------------

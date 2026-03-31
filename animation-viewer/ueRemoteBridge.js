@@ -195,59 +195,117 @@ import unreal, json
 
 CATEGORY_PATH = '${categoryPath}'
 ARK_FILES_PATH = '${arkFilesPath}'
-
-# Load category asset (used to filter ARKs by their Category property)
-cat_asset = None
-if CATEGORY_PATH:
-    try:
-        cat_asset = unreal.load_asset(CATEGORY_PATH)
-    except:
-        pass
+JUNK = ('ARK_Category', 'ARK_Schema', 'TEMPLATE', '_TEMP')
 
 ar = unreal.AssetRegistryHelpers.get_asset_registry()
 all_assets = ar.get_assets_by_path(ARK_FILES_PATH, True)
+ark_assets = [a for a in all_assets
+              if str(a.asset_name).startswith('ARK_Station_')
+              and not any(j in str(a.asset_name) for j in JUNK)]
 
-JUNK = ('ARK_Category', 'ARK_Schema', 'TEMPLATE', '_TEMP', 'ARK_InteractionType')
+cat_asset = None
+try:
+    cat_asset = unreal.load_asset(CATEGORY_PATH) if CATEGORY_PATH else None
+except:
+    pass
 
+# ── Step 1: Auto-discover ArkEditorConnection property names from the first
+#            ARK that has connections.  dir() on a UE Python struct gives us
+#            the real attribute list; we then verify with get_editor_property.
+# ─────────────────────────────────────────────────────────────────────────────
+CONN_PROPS = ['connections', 'Connections']
+SLOT_FALLBACK = ['slot_type','slot','SlotType','connection_type','tag','type','Type',
+                 'entry_type','EntryType','anim_type','AnimType','ark_slot','ArkSlot',
+                 'connectionType','ConnectionType','connection_slot','ConnectionSlot']
+ANIM_FALLBACK = ['animation','anim_sequence','anim','Animation','AnimSequence',
+                 'anim_ref','AnimRef','sequence','Sequence','animation_sequence',
+                 'AnimationSequence','anim_asset','AnimAsset','ark_anim','ArkAnim']
+
+_slot_prop = None
+_anim_prop = None
+
+for probe in ark_assets[:20]:
+    try:
+        pa = unreal.load_asset(str(probe.package_name) + '.' + str(probe.asset_name))
+        if not pa:
+            continue
+        pc = None
+        for cp in CONN_PROPS:
+            try:
+                v = pa.get_editor_property(cp)
+                if v:
+                    pc = list(v)
+                    break
+            except:
+                pass
+        if not pc:
+            continue
+        fc = pc[0]
+        # Collect candidate attr names: dir() + hardcoded fallbacks
+        try:
+            cands = [a for a in dir(fc) if not a.startswith('_')]
+        except:
+            cands = []
+        cands = cands + SLOT_FALLBACK + ANIM_FALLBACK
+        for attr in cands:
+            if _slot_prop and _anim_prop:
+                break
+            try:
+                v = fc.get_editor_property(attr)
+                if v is None:
+                    continue
+                t = type(v).__name__
+                vs = str(v)
+                # Slot: looks like an enum (short string with Entry/Exit/Idle
+                # or an integer index, or a type name without path separators)
+                if not _slot_prop and t in ('int','str','EArkConnectionType') or \
+                   not _slot_prop and any(kw in vs for kw in ['Entry','Exit','Idle','TrIn','TrOut','OneShot','Attentive']):
+                    _slot_prop = attr
+                # Anim: UE asset object with get_path_name
+                if not _anim_prop and hasattr(v, 'get_path_name') and hasattr(v, 'get_fname'):
+                    _anim_prop = attr
+            except:
+                pass
+        if _slot_prop or _anim_prop:
+            break
+    except:
+        pass
+
+# ── Step 2: Process all ARKs using the discovered (or fallback) property names
+# ─────────────────────────────────────────────────────────────────────────────
 result = []
-for asset_data in all_assets:
+for asset_data in ark_assets:
     name = str(asset_data.asset_name)
-    # Only process ARK_Station_ data assets; skip schema/category/template
-    if not name.startswith('ARK_Station_'):
-        continue
-    if any(j in name for j in JUNK):
-        continue
-
-    pkg = str(asset_data.package_name)
-    ark = unreal.load_asset(pkg + '.' + name)
+    pkg  = str(asset_data.package_name)
+    ark  = unreal.load_asset(pkg + '.' + name)
     if not ark:
         continue
 
-    # Filter by category if we loaded the category asset
+    # Optional category filter
     if cat_asset is not None:
         try:
-            ark_cat = ark.get_editor_property('category')
-            if ark_cat != cat_asset:
+            if ark.get_editor_property('category') != cat_asset:
                 continue
         except:
-            pass  # Can't read category — include it anyway
+            pass
 
-    # Read connection slots (property name varies by project's Data Asset class)
-    connections = []
+    # Get connection list
     conns_raw = None
-    for prop in ['connections', 'Connections', 'animation_connections', 'anim_connections', 'entries', 'animConnections']:
+    for cp in CONN_PROPS:
         try:
-            val = ark.get_editor_property(prop)
-            if val is not None:
-                conns_raw = list(val)
+            v = ark.get_editor_property(cp)
+            if v is not None:
+                conns_raw = list(v)
                 break
         except:
             pass
 
+    connections = []
     for conn in (conns_raw or []):
-        # Get slot type label
+        # ── Slot ──
         slot = 'Idle'
-        for sp in ['slot_type', 'slot', 'SlotType', 'connection_type', 'tag', 'type']:
+        candidates = ([_slot_prop] if _slot_prop else []) + SLOT_FALLBACK
+        for sp in candidates:
             try:
                 v = conn.get_editor_property(sp)
                 if v is not None:
@@ -256,12 +314,13 @@ for asset_data in all_assets:
             except:
                 pass
 
-        # Get the anim reference
+        # ── Animation asset ──
         anim = None
-        for ap in ['animation', 'anim_sequence', 'anim', 'Animation', 'Anim', 'anim_asset']:
+        acandidates = ([_anim_prop] if _anim_prop else []) + ANIM_FALLBACK
+        for ap in acandidates:
             try:
                 v = conn.get_editor_property(ap)
-                if v is not None:
+                if v is not None and hasattr(v, 'get_path_name'):
                     anim = v
                     break
             except:
@@ -277,11 +336,7 @@ for asset_data in all_assets:
             except:
                 pass
 
-    result.append({
-        'name': name,
-        'package': pkg,
-        'connections': connections,
-    })
+    result.append({'name': name, 'package': pkg, 'connections': connections})
 
 _result = json.dumps(result)
 `.trim(),
@@ -340,6 +395,60 @@ else:
                 if 'not find' not in err.lower() and 'not found' not in err.lower() and 'no property' not in err.lower():
                     props[pname] = {'err': err[:80]}
         result['props'] = props
+_result = json.dumps(result)
+`.trim(),
+
+  /**
+   * Inspect the actual properties of the first ArkEditorConnection struct using
+   * dir() so we can identify the correct slot-type and animation property names.
+   */
+  inspectConnectionProperties: (arkFilesPath) => `
+import unreal, json
+JUNK = ('Category', 'Schema', 'TEMPLATE', '_TEMP')
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+assets = ar.get_assets_by_path('${arkFilesPath}', True)
+ark_data = next((a for a in assets if str(a.asset_name).startswith('ARK_Station_') and not any(j in str(a.asset_name) for j in JUNK)), None)
+result = {}
+if not ark_data:
+    result = {'error': 'No ARK_Station_ found'}
+else:
+    ark = unreal.load_asset(str(ark_data.package_name) + '.' + str(ark_data.asset_name))
+    if not ark:
+        result = {'error': 'load_asset failed'}
+    else:
+        try:
+            conns = list(ark.get_editor_property('connections'))
+            result['ark_name'] = str(ark_data.asset_name)
+            result['conn_count'] = len(conns)
+            if conns:
+                conn = conns[0]
+                result['conn_class'] = str(type(conn).__name__)
+                # Use dir() to list all Python-visible attributes on this struct
+                try:
+                    all_attrs = [a for a in dir(conn) if not a.startswith('_')]
+                    result['dir_attrs'] = all_attrs
+                except Exception as de:
+                    all_attrs = []
+                    result['dir_error'] = str(de)
+                # Try get_editor_property on each discovered attribute
+                found_props = {}
+                for attr in all_attrs:
+                    try:
+                        v = conn.get_editor_property(attr)
+                        if v is None:
+                            continue
+                        t = type(v).__name__
+                        has_path = hasattr(v, 'get_path_name')
+                        try:
+                            vstr = str(v)[:200]
+                        except:
+                            vstr = '(unserializable)'
+                        found_props[attr] = {'type': t, 'has_asset_path': has_path, 'value': vstr}
+                    except:
+                        pass
+                result['found_props'] = found_props
+        except Exception as e:
+            result['error'] = str(e)
 _result = json.dumps(result)
 `.trim(),
 
