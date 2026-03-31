@@ -682,44 +682,28 @@ export default function AnimationViewerView() {
           var categoryPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
           var arkFilesPath = config.arkFilesUEPath  || CONFIG_DEFAULTS.arkFilesUEPath;
 
-          // Run Python and capture the RAW response before any parsing
-          // so debugging shows exactly what UE sends back
+          // Use the file-based path: Python writes to disk, we read it back
           var rawResp = null;
           var parseError = null;
           var ueArkData = null;
           try {
             var { PY } = await import('./ueRemoteBridge.js');
+            var outPath = UERemoteBridge.tempFilePath(config.contentRoot || 'C:\\Temp');
+            bridgeRef.current.setContentRoot(config.contentRoot || '');
+
+            var script = PY.getArksByCategory(categoryPath, arkFilesPath);
             rawResp = await bridgeRef.current.executePython(
-              PY.getArksByCategory(categoryPath, arkFilesPath)
+              script + '\ntry:\n    with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f:\n        _f.write(_result if isinstance(_result, str) else str(_result))\nexcept Exception as _e:\n    pass'
             );
-            // Read _result from PythonOutputs[0].CommandResult (FPythonCommandEx)
-            var d = (rawResp && rawResp.data) ? rawResp.data : rawResp;
-            var pyOuts = d?.PythonOutputs || d?.pythonOutputs;
-            var outputText = '';
-            if (Array.isArray(pyOuts) && pyOuts.length > 0) {
-              var entry = pyOuts[0];
-              outputText = (entry?.CommandResult ?? entry?.commandResult ?? entry?.Output ?? entry?.output ?? '').toString().trim();
-            }
-            if (!outputText) {
-              // Fallback: scan all string fields for JSON array
-              function findJson(obj) {
-                if (!obj || typeof obj !== 'object') return '';
-                for (var v of Object.values(obj)) {
-                  if (typeof v === 'string' && v.trim().startsWith('[')) return v.trim();
-                  if (v && typeof v === 'object') { var r = findJson(v); if (r) return r; }
-                }
-                return '';
-              }
-              outputText = findJson(d);
-            }
-            if (outputText && outputText !== 'None') {
-              ueArkData = JSON.parse(outputText);
-            }
+
+            // Read result file
+            var text = await window.appAPI.callTauriCommand('read_text_file', { path: outPath });
+            if (text && text.trim()) ueArkData = JSON.parse(text.trim());
           } catch (pe) {
             parseError = String(pe.message || pe);
           }
 
-          addDebugEntry('getArksByCategory', rawResp, ueArkData, parseError);
+          addDebugEntry('getArksByCategory (file)', rawResp, ueArkData, parseError);
           setShowDebug(true);
 
           if (Array.isArray(ueArkData) && ueArkData.length > 0) {
@@ -819,10 +803,17 @@ export default function AnimationViewerView() {
     if (!bridge || !bridge.isConnected) return;
     setShowDebug(true);
 
-    // Test 1: simplest possible Python — assign _result variable
+    var outPath = UERemoteBridge.tempFilePath(config.contentRoot || 'C:\\Temp');
+    bridge.setContentRoot(config.contentRoot || '');
+
+    // Test 1: simplest possible Python — write "PONG" to file, read it back
     try {
-      var r1 = await bridge.executePython('import json\n_result = json.dumps("PONG")');
-      addDebugEntry('ping test (expect PONG in PythonOutputs)', r1, null, null);
+      var r1 = await bridge.executePython(
+        'import json\n_result = json.dumps("PONG")\n' +
+        'with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f: _f.write(_result)'
+      );
+      var t1 = await window.appAPI.callTauriCommand('read_text_file', { path: outPath }).catch(function(e) { return 'READ ERROR: ' + e; });
+      addDebugEntry('ping test — expect "PONG" in file read', r1, t1, null);
     } catch (e) {
       addDebugEntry('ping test', null, null, String(e.message || e));
     }

@@ -648,23 +648,12 @@ class UERemoteBridge {
   /** Execute a Python script in the UE editor */
   async executePython(script) {
     const objectPath = await this._resolvePythonPath();
-    // PythonOutputs uses UE's FPythonCommandEx struct.
-    // Correct field names: Command (variable name) → CommandResult (value returned).
-    // UE evaluates the Python expression named in Command and stores it in CommandResult.
+    // Send only PythonScript — passing PythonOutputs with any struct causes a
+    // UE Remote Control crash across multiple UE5 versions. Never send it.
     const resp = await this._httpPut('/remote/object/call', {
       objectPath,
       functionName: 'ExecutePythonScript',
-      parameters: {
-        PythonScript: script,
-        PythonInputs: [],
-        PythonOutputs: [{
-          Command: '_result',
-          CommandFlags: 'None',
-          CommandResult: '',
-          LogOutput: [],
-          FileExecutionScope: 'CommandletClass',
-        }],
-      },
+      parameters: { PythonScript: script },
       generateTransaction: false,
     });
 
@@ -687,65 +676,53 @@ class UERemoteBridge {
   }
 
   /**
-   * Execute a Python script and parse its JSON result.
+   * Execute a Python script that writes its result to a temp file, then
+   * read the file back via Tauri and parse the JSON.
    *
-   * UE Remote Control does NOT capture print() stdout in the HTTP response.
-   * Scripts assign their result to `_result = json.dumps(...)` and we request
-   * it back via PythonOutputs using the FPythonCommandEx struct.
+   * This is the only crash-safe mechanism for getting data out of UE RC:
+   *   - print() stdout is NOT returned in the HTTP response
+   *   - PythonOutputs / FPythonCommandEx crashes UE across UE5 versions
+   *   - File I/O is reliable and version-independent
    *
-   * UE response shape:
-   *   { PythonOutputs: [{ Command: "_result", CommandResult: "<json>", ... }], ReturnValue: true }
+   * Scripts use:  _result = json.dumps(data)
+   * This method wraps the script to append:
+   *   with open(OUT_PATH, 'w', encoding='utf-8') as _f: _f.write(_result)
    *
-   * If UE doesn't support PythonOutputs (older builds), we fall back to
-   * scanning every string field in the response for valid JSON.
+   * @param {string} script    - Python script that sets `_result = json.dumps(...)`
+   * @param {string} outPath   - Absolute Windows path for the temp output file
    */
-  async executePythonJson(script) {
-    const resp = await this.executePython(script);
-    if (!resp) return null;
+  async executePythonJson(script, outPath) {
+    if (!outPath) throw new Error('executePythonJson requires an outPath');
 
-    const d = resp.data || resp;
+    // Wrap the script to write _result to disk
+    const escapedPath = outPath.replace(/\\/g, '\\\\');
+    const wrapped = [
+      script,
+      `try:`,
+      `    with open('${escapedPath}', 'w', encoding='utf-8') as _f:`,
+      `        _f.write(_result if isinstance(_result, str) else str(_result))`,
+      `except Exception as _e:`,
+      `    with open('${escapedPath}', 'w', encoding='utf-8') as _f:`,
+      `        import json as _json`,
+      `        _f.write(_json.dumps({'__write_error': str(_e)}))`,
+    ].join('\n');
 
-    // PRIMARY: PythonOutputs[0].CommandResult — correct FPythonCommandEx field
-    const pyOutputs = d?.PythonOutputs || d?.pythonOutputs;
-    if (Array.isArray(pyOutputs) && pyOutputs.length > 0) {
-      const entry = pyOutputs[0];
-      // Try CommandResult first, then other possible field names
-      const cr = entry?.CommandResult ?? entry?.commandResult
-                 ?? entry?.Output ?? entry?.output ?? '';
-      const out = cr.toString().trim();
-      if (out && out !== 'None' && out !== '') {
-        try { return JSON.parse(out); } catch {}
-      }
+    await this.executePython(wrapped);
 
-      // LogOutput may contain print() lines as a fallback
-      const log = entry?.LogOutput || entry?.logOutput;
-      if (Array.isArray(log)) {
-        for (const line of log) {
-          const s = (typeof line === 'string' ? line : line?.Output || '').trim();
-          if ((s.startsWith('[') || s.startsWith('{')) && s.length > 2) {
-            try { return JSON.parse(s); } catch {}
-          }
-        }
-      }
-    }
+    // Read the file back via Tauri
+    const api = window.appAPI;
+    if (!api || !api.callTauriCommand) throw new Error('appAPI.callTauriCommand not available');
+    const text = await api.callTauriCommand('read_text_file', { path: outPath });
+    if (!text || !text.trim()) return null;
+    return JSON.parse(text.trim());
+  }
 
-    // FALLBACK: walk every string field in the response for JSON
-    function walkForJson(obj) {
-      if (!obj || typeof obj !== 'object') return null;
-      for (const v of Object.values(obj)) {
-        if (typeof v === 'string') {
-          const s = v.trim();
-          if ((s.startsWith('[') || s.startsWith('{')) && s.length > 2) {
-            try { return JSON.parse(s); } catch {}
-          }
-        } else if (v && typeof v === 'object') {
-          const r = walkForJson(v);
-          if (r !== null) return r;
-        }
-      }
-      return null;
-    }
-    return walkForJson(d);
+  /** Derive the temp output file path from the UE content root */
+  static tempFilePath(contentRoot) {
+    // contentRoot = D:\sun-dev\Sundance\Content
+    // → D:\sun-dev\Sundance\Saved\LedgerAnimViewer.json
+    const projectRoot = contentRoot.replace(/[\\/]Content[\\/]?$/, '');
+    return projectRoot + '\\Saved\\LedgerAnimViewer.json';
   }
 
   /** Reset the cached Python path (call if the plugin was just enabled) */
@@ -757,8 +734,18 @@ class UERemoteBridge {
   // High-level animation commands
   // -------------------------------------------------------------------------
 
+  _defaultOutPath() {
+    // Fall back to a known-writable Windows temp path if no contentRoot is set
+    return this._outPath || 'C:\\Temp\\LedgerAnimViewer.json';
+  }
+
+  /** Set the temp file path derived from the UE project root */
+  setContentRoot(contentRoot) {
+    this._outPath = UERemoteBridge.tempFilePath(contentRoot);
+  }
+
   async listAnimationsFromUE() {
-    return this.executePythonJson(PY.listAnimSequences());
+    return this.executePythonJson(PY.listAnimSequences(), this._defaultOutPath());
   }
 
   /**
@@ -766,7 +753,7 @@ class UERemoteBridge {
    * Returns array of { name, path, isParented, parentName }
    */
   async getArkAnimations(arkAssetPath) {
-    return this.executePythonJson(PY.getArkAnimations(arkAssetPath));
+    return this.executePythonJson(PY.getArkAnimations(arkAssetPath), this._defaultOutPath());
   }
 
   /**
@@ -777,27 +764,23 @@ class UERemoteBridge {
     const ueContentPath = (contentPath || '')
       .replace(/\\/g, '/')
       .replace(/^[A-Za-z]:\//, '/Game/');
-    return this.executePythonJson(PY.getAllArkAnimations(ueContentPath));
+    return this.executePythonJson(PY.getAllArkAnimations(ueContentPath), this._defaultOutPath());
   }
 
   /**
    * Get all ARK_Station_ data assets filtered by the given category asset path.
    * For each ARK, returns its connection slots (Entry, Exit, Idle 1–N).
-   *
-   * @param {string} categoryPath  UE path e.g. /Game/Gameplay/Stations/ARK_Files/ARK_Category/ARK_Category_Stations_Generic
-   * @param {string} arkFilesPath  UE path e.g. /Game/Gameplay/Stations/ARK_Files
-   * @returns {Array<{name, package, connections}>}
    */
   async getArksByCategory(categoryPath, arkFilesPath) {
-    return this.executePythonJson(PY.getArksByCategory(categoryPath, arkFilesPath));
+    return this.executePythonJson(PY.getArksByCategory(categoryPath, arkFilesPath), this._defaultOutPath());
   }
 
   async getAnimMetadata(assetPath) {
-    return this.executePythonJson(PY.getAnimMeta(assetPath));
+    return this.executePythonJson(PY.getAnimMeta(assetPath), this._defaultOutPath());
   }
 
   async listSkeletons() {
-    return this.executePythonJson(PY.listSkeletons());
+    return this.executePythonJson(PY.listSkeletons(), this._defaultOutPath());
   }
 
   async playAnimationInUE(animAssetPath, skeletonPath) {
