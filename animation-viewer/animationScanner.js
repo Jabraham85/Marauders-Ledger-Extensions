@@ -573,11 +573,13 @@ async function scanAnimations(contentRoot, onProgress) {
 
   progress('Scan complete.', 100);
 
+  const totalAssetCount = arkDataFiles.length + anmSeqFiles.length;
+
   return {
     arks,
     behaviors,
-    allFiles: files,
-    assetCount: assetFiles.length,
+    allFiles: [...arkDataFiles, ...anmSeqFiles],
+    assetCount: totalAssetCount,
     scannedAt: new Date().toISOString(),
     contentRoot,
   };
