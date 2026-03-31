@@ -692,22 +692,27 @@ export default function AnimationViewerView() {
             rawResp = await bridgeRef.current.executePython(
               PY.getArksByCategory(categoryPath, arkFilesPath)
             );
-            // Walk every plausible field where UE RC might put stdout
-            var candidates = [];
-            if (rawResp) {
-              var d = rawResp.data || rawResp;
-              candidates = [
-                d?.ReturnValue, d?.returnValue,
-                d?.output, d?.Output,
-                d?.PythonScript, d?.pythonScript,
-                d?.CommandResult, d?.commandResult,
-                d?.body, d?.Body,
-                typeof d === 'string' ? d : null,
-              ];
+            // Read _result from PythonOutputs (the correct UE RC mechanism)
+            var d = (rawResp && rawResp.data) ? rawResp.data : rawResp;
+            var pyOuts = d?.PythonOutputs || d?.pythonOutputs;
+            var outputText = '';
+            if (Array.isArray(pyOuts) && pyOuts.length > 0) {
+              outputText = (pyOuts[0]?.Output ?? pyOuts[0]?.output ?? '').toString().trim();
             }
-            var outputText = candidates.find(function(c) { return typeof c === 'string' && c.trim().startsWith('['); }) || '';
-            if (outputText.trim()) {
-              ueArkData = JSON.parse(outputText.trim());
+            if (!outputText) {
+              // Fallback: scan all string fields for JSON array
+              function findJson(obj) {
+                if (!obj || typeof obj !== 'object') return '';
+                for (var v of Object.values(obj)) {
+                  if (typeof v === 'string' && v.trim().startsWith('[')) return v.trim();
+                  if (v && typeof v === 'object') { var r = findJson(v); if (r) return r; }
+                }
+                return '';
+              }
+              outputText = findJson(d);
+            }
+            if (outputText && outputText !== 'None') {
+              ueArkData = JSON.parse(outputText);
             }
           } catch (pe) {
             parseError = String(pe.message || pe);
@@ -813,22 +818,22 @@ export default function AnimationViewerView() {
     if (!bridge || !bridge.isConnected) return;
     setShowDebug(true);
 
-    // Test 1: simplest possible Python — just print a string
+    // Test 1: simplest possible Python — assign _result variable
     try {
-      var r1 = await bridge.executePython('print("PING")');
-      addDebugEntry('ping test', r1, null, null);
+      var r1 = await bridge.executePython('import json\n_result = json.dumps("PONG")');
+      addDebugEntry('ping test (expect PONG in PythonOutputs)', r1, null, null);
     } catch (e) {
       addDebugEntry('ping test', null, null, String(e.message || e));
     }
 
-    // Test 2: list the first 3 ARK_Station_ assets without any filtering
+    // Test 2: list the first 5 ARK_Station_ assets without any filtering
     try {
       var listScript = [
         'import unreal, json',
         'ar = unreal.AssetRegistryHelpers.get_asset_registry()',
         "assets = ar.get_assets_by_path('/Game/Gameplay/Stations/ARK_Files', True)",
         "found = [str(a.asset_name) for a in assets if str(a.asset_name).startswith('ARK_Station_')][:5]",
-        'print(json.dumps({"count": len(found), "sample": found}))',
+        '_result = json.dumps({"count": len(found), "sample": found})',
       ].join('\n');
       var r2 = await bridge.executePython(listScript);
       addDebugEntry('list ARK_Station_ (first 5)', r2, null, null);
@@ -842,7 +847,7 @@ export default function AnimationViewerView() {
       var catScript = [
         'import unreal, json',
         "cat = unreal.load_asset('" + catPath + "')",
-        'print(json.dumps({"found": cat is not None, "type": str(type(cat).__name__) if cat else None}))',
+        '_result = json.dumps({"found": cat is not None, "type": str(type(cat).__name__) if cat else None})',
       ].join('\n');
       var r3 = await bridge.executePython(catScript);
       addDebugEntry('load category asset', r3, null, null);
@@ -850,7 +855,7 @@ export default function AnimationViewerView() {
       addDebugEntry('load category asset', null, null, String(e.message || e));
     }
 
-    // Test 4: load one ARK and dump ALL its editor properties
+    // Test 4: load one ARK and probe every likely property name for connections
     try {
       var arkPath = config.arkFilesUEPath || CONFIG_DEFAULTS.arkFilesUEPath;
       var propScript = [
@@ -862,26 +867,17 @@ export default function AnimationViewerView() {
         '    ark = unreal.load_asset(str(ark_data.package_name) + "." + str(ark_data.asset_name))',
         '    if ark:',
         '        props = {}',
-        '        for p in ark.get_editor_property.__doc__.split() if ark.get_editor_property.__doc__ else []:',
-        '            pass',
-        '        # Use find_property_data to get property list',
-        '        try:',
-        '            cls = ark.get_class()',
-        '            prop_names = [p.get_name() for p in cls.get_properties_for_blueprint()] if hasattr(cls, "get_properties_for_blueprint") else []',
-        '        except:',
-        '            prop_names = []',
-        '        # Try known property names directly',
-        '        for pname in ["connections","Connections","anim_connections","entries","category","Category","schema","Schema"]:',
+        '        for pname in ["connections","Connections","anim_connections","animConnections","entries","Entries","category","Category","schema","Schema","slot_configs","SlotConfigs"]:',
         '            try:',
         '                v = ark.get_editor_property(pname)',
         '                props[pname] = str(type(v).__name__) + " len=" + str(len(list(v)) if hasattr(v,"__iter__") and not isinstance(v,str) else -1)',
         '            except Exception as ex:',
         '                props[pname] = "ERR:" + str(ex)[:80]',
-        '        print(json.dumps({"ark": str(ark_data.asset_name), "props": props, "known_props": prop_names[:20]}))',
+        '        _result = json.dumps({"ark": str(ark_data.asset_name), "props": props})',
         '    else:',
-        '        print(json.dumps({"error": "load_asset returned None"}))',
+        '        _result = json.dumps({"error": "load_asset returned None"})',
         'else:',
-        '    print(json.dumps({"error": "no ARK_Station_ assets found at path"}))',
+        '    _result = json.dumps({"error": "no ARK_Station_ assets found at path: ' + arkPath + '"})',
       ].join('\n');
       var r4 = await bridge.executePython(propScript);
       addDebugEntry('inspect ARK properties', r4, null, null);
@@ -1206,6 +1202,8 @@ export default function AnimationViewerView() {
                 var v = obj[k];
                 var label = prefix ? prefix + '.' + k : k;
                 if (typeof v === 'string') rawFields.push({ label, value: v });
+                else if (typeof v === 'boolean' || typeof v === 'number') rawFields.push({ label, value: String(v) });
+                else if (Array.isArray(v)) rawFields.push({ label, value: JSON.stringify(v).slice(0, 300) });
                 else if (v && typeof v === 'object') collectFields(v, label);
               }
             }

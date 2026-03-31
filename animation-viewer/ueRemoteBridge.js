@@ -33,7 +33,7 @@ for a in assets:
         'path': path,
         'package': str(a.package_path),
     })
-print(json.dumps(result))
+_result = json.dumps(result)
 `.trim(),
 
   /** Get animation metadata (duration, frame count, skeleton) */
@@ -49,10 +49,9 @@ if anim:
         'rateScale': float(anim.get_editor_property('rate_scale') or 1.0),
         'skeleton': str(sk.get_path_name()) if sk else None,
     }
-    # rate_scale * frameCount / fps gives duration approximation
-    print(json.dumps(result))
+    _result = json.dumps(result)
 else:
-    print(json.dumps({'error': 'Asset not found'}))
+    _result = json.dumps({'error': 'Asset not found'})
 `.trim(),
 
   /** List all SkeletalMesh assets for skeleton selection */
@@ -61,7 +60,7 @@ import unreal, json
 ar = unreal.AssetRegistryHelpers.get_asset_registry()
 assets = ar.get_assets_by_class(unreal.TopLevelAssetPath('/Script/Engine', 'Skeleton'), True)
 result = [{'name': str(a.asset_name), 'path': str(a.package_name) + '.' + str(a.asset_name)} for a in assets]
-print(json.dumps(result))
+_result = json.dumps(result)
 `.trim(),
 
   /** Spawn a preview SkeletalMeshActor and play an animation */
@@ -91,7 +90,7 @@ import unreal, json
 result = []
 ark = unreal.load_asset('${arkAssetPath}')
 if not ark:
-    print(json.dumps({'error': 'ARK not found: ${arkAssetPath}'}))
+    _result = json.dumps({'error': 'ARK not found: ${arkAssetPath}'})
 else:
     # Try common property names for animation collections in Data Assets
     anim_entries = []
@@ -125,7 +124,7 @@ else:
             'isParented': parent is not None,
             'parentName': str(parent.get_fname()) if parent else None,
         })
-    print(json.dumps(result))
+    _result = json.dumps(result)
 `.trim(),
 
   /**
@@ -177,7 +176,7 @@ for asset_data in all_assets:
             'parentName': str(parent.get_fname()) if parent else None,
         })
     results[name] = ark_anims
-print(json.dumps(results))
+_result = json.dumps(results)
 `.trim(),
 
   /**
@@ -284,7 +283,7 @@ for asset_data in all_assets:
         'connections': connections,
     })
 
-print(json.dumps(result))
+_result = json.dumps(result)
 `.trim(),
 
   /** Stop playback by destroying preview actor */
@@ -649,10 +648,17 @@ class UERemoteBridge {
   /** Execute a Python script in the UE editor */
   async executePython(script) {
     const objectPath = await this._resolvePythonPath();
+    // Always request _result back via PythonOutputs so callers can read it.
+    // Scripts that set _result = '...' will have it returned in PythonOutputs[0].Output.
+    // Scripts that don't set _result still work (Output will be empty / default).
     const resp = await this._httpPut('/remote/object/call', {
       objectPath,
       functionName: 'ExecutePythonScript',
-      parameters: { PythonScript: script },
+      parameters: {
+        PythonScript: script,
+        PythonInputs: [],
+        PythonOutputs: [{ Output: '', Name: '_result' }],
+      },
       generateTransaction: false,
     });
 
@@ -674,44 +680,49 @@ class UERemoteBridge {
     return resp;
   }
 
-  /** Execute Python and parse JSON from stdout */
+  /**
+   * Execute a Python script and parse its JSON result.
+   *
+   * UE Remote Control does NOT return print() stdout in the HTTP response.
+   * Instead, scripts must assign their result to the Python variable `_result`
+   * (as a JSON string), and we request it back via PythonOutputs.
+   *
+   * Response shape:
+   *   { PythonOutputs: [{ Name: "_result", Output: "<json string>" }], ReturnValue: true }
+   */
   async executePythonJson(script) {
     const resp = await this.executePython(script);
     if (!resp) return null;
 
-    const d = resp.data || {};
+    const d = resp.data || resp;
 
-    // UE5 Remote Control puts print() output in LogOutput, not ReturnValue.
-    // ReturnValue is a boolean (true/false) indicating script success.
-    // Check LogOutput first, then fall back to other known field names.
-    if (Array.isArray(d.LogOutput)) {
-      for (const entry of d.LogOutput) {
-        const text = (entry?.Output || entry?.output || '').trim();
-        if (!text || text === 'ping') continue;
-        try { return JSON.parse(text); } catch { /* not JSON, skip */ }
+    // PRIMARY: PythonOutputs[0].Output — the correct UE RC mechanism
+    const pyOutputs = d?.PythonOutputs || d?.pythonOutputs;
+    if (Array.isArray(pyOutputs) && pyOutputs.length > 0) {
+      const out = (pyOutputs[0]?.Output ?? pyOutputs[0]?.output ?? '').toString().trim();
+      if (out && out !== 'None') {
+        try { return JSON.parse(out); } catch {}
       }
     }
 
-    // Some UE versions / RC builds return output in these fields as a string
-    const candidates = [d.ReturnValue, d.output, d.PythonScript, d.result];
-    for (const val of candidates) {
-      if (typeof val === 'string' && val.trim()) {
-        try { return JSON.parse(val.trim()); } catch { /* not JSON, skip */ }
+    // FALLBACK: scan all string fields for anything that looks like JSON
+    // (covers edge cases in older UE RC builds)
+    function walkJson(obj) {
+      if (!obj || typeof obj !== 'object') return null;
+      for (const v of Object.values(obj)) {
+        if (typeof v === 'string') {
+          const s = v.trim();
+          if ((s.startsWith('[') || s.startsWith('{')) && s.length > 2) {
+            try { return JSON.parse(s); } catch {}
+          }
+        } else if (v && typeof v === 'object') {
+          const r = walkJson(v);
+          if (r !== null) return r;
+        }
       }
+      return null;
     }
-
-    // Last resort: scan the raw HTTP body for a JSON array or object
-    const raw = resp.raw || '';
-    if (raw.length > 2) {
-      const arrMatch = raw.match(/(\[[\s\S]*\])/);
-      const objMatch = raw.match(/(\{[\s\S]*\})/);
-      const candidate = arrMatch ? arrMatch[1] : objMatch ? objMatch[1] : null;
-      if (candidate) {
-        try { return JSON.parse(candidate); } catch { /* corrupted */ }
-      }
-    }
-
-    return null;
+    return walkJson(d);
   }
 
   /** Reset the cached Python path (call if the plugin was just enabled) */
