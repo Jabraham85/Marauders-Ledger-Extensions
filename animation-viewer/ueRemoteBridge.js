@@ -24,9 +24,13 @@ ar = unreal.AssetRegistryHelpers.get_asset_registry()
 assets = ar.get_assets_by_class(unreal.TopLevelAssetPath('/Script/Engine', 'AnimSequence'), True)
 result = []
 for a in assets:
+    # object_path removed in UE5.1 — reconstruct from package_name + asset_name
+    pkg = str(a.package_name)
+    name = str(a.asset_name)
+    path = pkg + '.' + name
     result.append({
-        'name': str(a.asset_name),
-        'path': str(a.object_path),
+        'name': name,
+        'path': path,
         'package': str(a.package_path),
     })
 print(json.dumps(result))
@@ -56,7 +60,7 @@ else:
 import unreal, json
 ar = unreal.AssetRegistryHelpers.get_asset_registry()
 assets = ar.get_assets_by_class(unreal.TopLevelAssetPath('/Script/Engine', 'Skeleton'), True)
-result = [{'name': str(a.asset_name), 'path': str(a.object_path)} for a in assets]
+result = [{'name': str(a.asset_name), 'path': str(a.package_name) + '.' + str(a.asset_name)} for a in assets]
 print(json.dumps(result))
 `.trim(),
 
@@ -138,7 +142,7 @@ for asset_data in all_assets:
     name = str(asset_data.asset_name)
     if not name.startswith('ARK_Station'):
         continue
-    ark = unreal.load_asset(str(asset_data.object_path))
+    ark = unreal.load_asset(str(asset_data.package_name) + '.' + str(asset_data.asset_name))
     if not ark:
         continue
     anim_entries = []
