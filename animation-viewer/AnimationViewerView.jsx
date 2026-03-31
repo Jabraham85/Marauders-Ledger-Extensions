@@ -28,6 +28,8 @@ var CONFIG_DEFAULTS = {
   skeletonPathFemale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_f_med_nrw_rig',
   // Male default: generic male student (M_MED_NRW) — same build as Garreth Weasley
   skeletonPathMale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_m_med_nrw_rig',
+  // Comma-separated UE content paths scanned when browsing props
+  propSearchPaths: '/Game/Gameplay/Stations,/Game/Art/Props/Stations',
 };
 
 function loadConfig() {
@@ -198,19 +200,99 @@ var ConnectionBadge = memo(function ConnectionBadge({ status }) {
 // ---------------------------------------------------------------------------
 // Video player
 // ---------------------------------------------------------------------------
-var VideoPreviewPanel = memo(function VideoPreviewPanel({ src, title, onClose }) {
+// propOverlay: { x, y, w, h, rotation } all in 0-1 normalised coords
+// onEnded: called when video finishes (used by sequence chain)
+// onPropOverlayChange: called with new overlay coords when user drags
+// ---------------------------------------------------------------------------
+var VideoPreviewPanel = memo(function VideoPreviewPanel({
+  src, title, onClose, onEnded,
+  propOverlay, propName, onPropOverlayChange,
+}) {
   var videoRef = useRef(null);
+  var canvasRef = useRef(null);
   var [playing, setPlaying] = useState(false);
   var [currentTime, setCurrentTime] = useState(0);
   var [duration, setDuration] = useState(0);
+  var [editProp, setEditProp] = useState(false);
+  var dragStateRef = useRef(null); // { mode: 'move'|'resize', startX, startY, origOverlay }
 
   useEffect(function() { setPlaying(false); setCurrentTime(0); setDuration(0); }, [src]);
+
+  // Redraw canvas whenever overlay, src, or editProp changes
+  useEffect(function() {
+    var canvas = canvasRef.current;
+    var video = videoRef.current;
+    if (!canvas || !propOverlay) return;
+    var W = canvas.offsetWidth; var H = canvas.offsetHeight;
+    canvas.width = W; canvas.height = H;
+    var ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, W, H);
+    var rx = propOverlay.x * W; var ry = propOverlay.y * H;
+    var rw = propOverlay.w * W; var rh = propOverlay.h * H;
+    ctx.save();
+    if (propOverlay.rotation) {
+      ctx.translate(rx + rw / 2, ry + rh / 2);
+      ctx.rotate((propOverlay.rotation * Math.PI) / 180);
+      ctx.translate(-(rx + rw / 2), -(ry + rh / 2));
+    }
+    ctx.fillStyle = 'rgba(99,179,237,0.18)';
+    ctx.strokeStyle = editProp ? '#60a5fa' : 'rgba(99,179,237,0.6)';
+    ctx.lineWidth = editProp ? 2 : 1.5;
+    ctx.setLineDash(editProp ? [] : [4, 3]);
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeRect(rx, ry, rw, rh);
+    // Label
+    ctx.setLineDash([]);
+    ctx.font = 'bold 11px system-ui,sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(propName || 'Prop', rx + 6, ry + 14);
+    // Resize handle (bottom-right)
+    if (editProp) {
+      ctx.fillStyle = '#60a5fa';
+      ctx.fillRect(rx + rw - 8, ry + rh - 8, 8, 8);
+    }
+    ctx.restore();
+  });
 
   function toggle() {
     var v = videoRef.current; if (!v) return;
     if (v.paused) { v.play(); setPlaying(true); } else { v.pause(); setPlaying(false); }
   }
   function fmt(t) { var s = Math.floor(t % 60); var m = Math.floor(t / 60); return m + ':' + (s < 10 ? '0' : '') + s; }
+
+  function onCanvasPointerDown(e) {
+    if (!editProp || !propOverlay || !onPropOverlayChange) return;
+    var canvas = canvasRef.current; if (!canvas) return;
+    var rect = canvas.getBoundingClientRect();
+    var cx = (e.clientX - rect.left) / rect.width;
+    var cy = (e.clientY - rect.top) / rect.height;
+    var o = propOverlay;
+    // Hit resize handle (bottom-right corner, 12px in normalised space)
+    var resizeThresh = 12 / rect.width;
+    var isResize = cx >= o.x + o.w - resizeThresh && cy >= o.y + o.h - resizeThresh &&
+                   cx <= o.x + o.w + resizeThresh && cy <= o.y + o.h + resizeThresh;
+    if (!isResize && (cx < o.x || cx > o.x + o.w || cy < o.y || cy > o.y + o.h)) return;
+    dragStateRef.current = { mode: isResize ? 'resize' : 'move', startX: cx, startY: cy, origOverlay: { ...o } };
+    canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }
+
+  function onCanvasPointerMove(e) {
+    var ds = dragStateRef.current; if (!ds || !propOverlay || !onPropOverlayChange) return;
+    var canvas = canvasRef.current; if (!canvas) return;
+    var rect = canvas.getBoundingClientRect();
+    var cx = (e.clientX - rect.left) / rect.width;
+    var cy = (e.clientY - rect.top) / rect.height;
+    var dx = cx - ds.startX; var dy = cy - ds.startY;
+    var o = ds.origOverlay;
+    if (ds.mode === 'move') {
+      onPropOverlayChange({ ...o, x: Math.max(0, Math.min(1 - o.w, o.x + dx)), y: Math.max(0, Math.min(1 - o.h, o.y + dy)) });
+    } else {
+      onPropOverlayChange({ ...o, w: Math.max(0.05, o.w + dx), h: Math.max(0.05, o.h + dy) });
+    }
+  }
+
+  function onCanvasPointerUp() { dragStateRef.current = null; }
 
   if (!src) return (
     <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -224,13 +306,29 @@ var VideoPreviewPanel = memo(function VideoPreviewPanel({ src, title, onClose })
       {title && (
         <div style={{ padding: '6px 12px', background: '#1e293b', color: '#e2e8f0', fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
           <span style={{ flex: 1 }}>{title}</span>
+          {propOverlay && onPropOverlayChange && (
+            <button onClick={function() { setEditProp(function(p) { return !p; }); }}
+              style={{ padding: '2px 8px', borderRadius: 4, border: '1px solid ' + (editProp ? '#60a5fa' : '#334155'),
+                background: editProp ? '#1d4ed8' : 'none', color: editProp ? '#fff' : '#94a3b8', fontSize: 11, cursor: 'pointer' }}>
+              {editProp ? '✓ Positioning' : '⊹ Prop Position'}
+            </button>
+          )}
           {onClose && <button onClick={onClose} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 16 }}>×</button>}
         </div>
       )}
-      <video ref={videoRef} src={src} style={{ width: '100%', flex: 1, objectFit: 'contain', background: '#000' }}
-        onTimeUpdate={function() { if (videoRef.current) setCurrentTime(videoRef.current.currentTime); }}
-        onLoadedMetadata={function() { if (videoRef.current) setDuration(videoRef.current.duration || 0); }}
-        onEnded={function() { setPlaying(false); }} />
+      <div style={{ flex: 1, position: 'relative', overflow: 'hidden', background: '#000' }}>
+        <video ref={videoRef} src={src} style={{ width: '100%', height: '100%', objectFit: 'contain', display: 'block' }}
+          onTimeUpdate={function() { if (videoRef.current) setCurrentTime(videoRef.current.currentTime); }}
+          onLoadedMetadata={function() { if (videoRef.current) setDuration(videoRef.current.duration || 0); }}
+          onEnded={function() { setPlaying(false); if (onEnded) onEnded(); }} />
+        {propOverlay && (
+          <canvas ref={canvasRef}
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', cursor: editProp ? 'crosshair' : 'default' }}
+            onPointerDown={onCanvasPointerDown}
+            onPointerMove={onCanvasPointerMove}
+            onPointerUp={onCanvasPointerUp} />
+        )}
+      </div>
       <div style={{ padding: '8px 12px', background: '#1e293b', display: 'flex', alignItems: 'center', gap: 10 }}>
         <button onClick={toggle} style={{ width: 28, height: 28, borderRadius: 4, border: 'none', cursor: 'pointer',
           background: '#3b82f6', color: '#fff', fontSize: 14, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -425,27 +523,53 @@ var ExportJobRow = memo(function ExportJobRow({ job, onCancel }) {
 // ---------------------------------------------------------------------------
 // Sequence clip
 // ---------------------------------------------------------------------------
-var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, onDragStart, isDragging }) {
+var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, onDragStart, isDragging, onAssignProp, onRemoveProp }) {
   var color = anmTypeColor(clip.animLabel);
+  var hasVideo = !!clip.videoPath;
+  var hasProp = !!clip.propName;
   return (
-    <div
-      data-clip-index={index}
-      onPointerDown={function(e) { e.currentTarget.setPointerCapture(e.pointerId); onDragStart(e, index); }}
-      style={{
-        minWidth: 130, maxWidth: 200, height: 72, borderRadius: 6, flexShrink: 0,
-        background: color + '18', border: '2px solid ' + color + '55', borderLeft: '4px solid ' + color,
-        display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
-        padding: '6px 8px', cursor: isDragging ? 'grabbing' : 'grab',
-        opacity: isDragging ? 0.45 : 1, userSelect: 'none', touchAction: 'none', position: 'relative',
-      }}
-    >
-      <div style={{ fontSize: 10, fontWeight: 700, color, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{clip.animLabel || 'Anim'}</div>
-      <div style={{ fontSize: 11, fontWeight: 600, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.behaviorName || clip.arkName}</div>
-      <div style={{ fontSize: 10, color: '#64748b' }}>{clip.sitType} · {clip.slotConfig}</div>
-      <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemove(index); }}
-        style={{ position: 'absolute', top: 3, right: 5, background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 13 }}>×</button>
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative' }}>
+      <div
+        data-clip-index={index}
+        onPointerDown={function(e) { e.currentTarget.setPointerCapture(e.pointerId); onDragStart(e, index); }}
+        style={{
+          width: 160, borderRadius: 6,
+          background: color + '18', border: '2px solid ' + color + '55', borderLeft: '4px solid ' + color,
+          display: 'flex', flexDirection: 'column', gap: 2,
+          padding: '6px 8px 6px 8px', cursor: isDragging ? 'grabbing' : 'grab',
+          opacity: isDragging ? 0.45 : 1, userSelect: 'none', touchAction: 'none', position: 'relative',
+        }}
+      >
+        {/* Header row: position badge + slot label + video dot */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <span style={{ fontSize: 9, fontWeight: 700, color: '#475569', background: '#1e293b', borderRadius: 3, padding: '1px 4px', minWidth: 16, textAlign: 'center' }}>#{index + 1}</span>
+          <span style={{ fontSize: 10, fontWeight: 700, color, textTransform: 'uppercase', letterSpacing: '0.06em', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.animLabel || 'Anim'}</span>
+          <span title={hasVideo ? 'Video export matched' : 'No video export yet'}
+            style={{ width: 7, height: 7, borderRadius: '50%', background: hasVideo ? '#4ade80' : '#334155', flexShrink: 0 }} />
+        </div>
+        <div style={{ fontSize: 11, fontWeight: 600, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.behaviorName || clip.arkName}</div>
+        <div style={{ fontSize: 10, color: '#64748b' }}>{clip.sitType} · {clip.slotConfig}</div>
+        {/* Prop badge */}
+        {hasProp && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 3, marginTop: 1 }}>
+            <span style={{ fontSize: 9, background: '#0ea5e918', border: '1px solid #0ea5e940', color: '#38bdf8', borderRadius: 3, padding: '1px 5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 110 }}>⬡ {clip.propName}</span>
+            <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemoveProp(clip.clipId); }}
+              style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 10, padding: 0, lineHeight: 1 }}>×</button>
+          </div>
+        )}
+        {/* Remove button */}
+        <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemove(index); }}
+          style={{ position: 'absolute', top: 3, right: 5, background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 13 }}>×</button>
+      </div>
+      {/* Assign prop button below card */}
+      <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onAssignProp(clip.clipId); }}
+        style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3, border: '1px solid #334155',
+          background: hasProp ? '#0c4a6e' : 'none', color: hasProp ? '#38bdf8' : '#475569', cursor: 'pointer' }}>
+        {hasProp ? '⬡ Change Prop' : '+ Prop'}
+      </button>
+      {/* Arrow connector */}
       {index < total - 1 && (
-        <div style={{ position: 'absolute', right: -16, top: '50%', transform: 'translateY(-50%)', color: '#475569', fontSize: 16, pointerEvents: 'none' }}>→</div>
+        <div style={{ position: 'absolute', right: -18, top: 36, color: '#475569', fontSize: 16, pointerEvents: 'none' }}>→</div>
       )}
     </div>
   );
@@ -479,6 +603,7 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Project Paths</div>
       {row('UE Content Root', 'contentRoot', 'text', 'D:\\sun-dev\\Sundance\\Content', 'Folder containing your UE project Content directory (used for offline filesystem scan)')}
       {row('Video Exports Folder', 'videoExportsPath', 'text', 'D:\\AnimExports', 'Folder where .mp4 exports are saved or will be saved')}
+      {row('Prop Search Paths', 'propSearchPaths', 'text', '/Game/Gameplay/Stations,/Game/Art/Props/Stations', 'Comma-separated UE content paths to scan for static/skeletal mesh props')}
 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, marginTop: 24, textTransform: 'uppercase', letterSpacing: '0.08em' }}>ARK Category Filter</div>
       <div style={{ padding: 12, borderRadius: 6, background: '#1a2035', border: '1px solid #334155', marginBottom: 16 }}>
@@ -639,9 +764,17 @@ export default function AnimationViewerView() {
   // Sequence builder
   var [sequence, setSequence] = useState([]);
   var [seqPlaying, setSeqPlaying] = useState(false);
+  var [seqClips, setSeqClips] = useState([]); // active play-list (filtered clips with videoPath)
+  var [seqCurrentClip, setSeqCurrentClip] = useState(null); // clip object currently playing
   var seqIndexRef = useRef(0);
   var dragRef = useRef({ active: false, fromIndex: -1, toIndex: -1 });
   var [dragFrom, setDragFrom] = useState(-1);
+
+  // Prop browser
+  var [props, setProps] = useState([]);          // fetched from UE
+  var [propSearch, setPropSearch] = useState('');
+  var [showPropPicker, setShowPropPicker] = useState(false);
+  var [pendingClipId, setPendingClipId] = useState(null);
 
   // Export
   var [exportQueue, setExportQueue] = useState([]);
@@ -1213,11 +1346,93 @@ export default function AnimationViewerView() {
 
   function handlePlaySequence() {
     var clips = sequence.filter(function(c) { return c.videoPath; });
-    if (!clips.length) { alert('No video exports matched for the animations in this sequence. Export MP4s first.'); return; }
-    setSeqPlaying(true); seqIndexRef.current = 0;
-    var clip = clips[0];
-    setPreviewVideoSrc(convertFileSrc(clip.videoPath));
-    setPreviewTitle('Seq 1/' + clips.length + ' — ' + clip.behaviorName + ' ' + clip.animLabel);
+    if (!clips.length) {
+      showToast('No video exports matched. Export MP4s first, then preview the sequence.', 'warn');
+      return;
+    }
+    setSeqClips(clips);
+    setSeqCurrentClip(clips[0]);
+    seqIndexRef.current = 0;
+    setSeqPlaying(true);
+    setPreviewVideoSrc(convertFileSrc(clips[0].videoPath));
+    setPreviewTitle('1/' + clips.length + ' — ' + (clips[0].animLabel || clips[0].animRaw));
+  }
+
+  function handleSeqEnded() {
+    var next = seqIndexRef.current + 1;
+    setSeqClips(function(prev) {
+      if (next < prev.length) {
+        seqIndexRef.current = next;
+        setSeqCurrentClip(prev[next]);
+        setPreviewVideoSrc(convertFileSrc(prev[next].videoPath));
+        setPreviewTitle((next + 1) + '/' + prev.length + ' — ' + (prev[next].animLabel || prev[next].animRaw));
+        return prev;
+      }
+      setSeqPlaying(false);
+      setSeqCurrentClip(null);
+      setPreviewVideoSrc(null);
+      return [];
+    });
+  }
+
+  function handleSortBySlot() {
+    var order = { TrIn: 0, Entry: 1, Idle: 2, TrOut: 3, Exit: 4 };
+    setSequence(function(prev) {
+      return [...prev].sort(function(a, b) {
+        var la = a.animLabel || ''; var lb = b.animLabel || '';
+        var ka = Object.keys(order).find(function(k) { return la.includes(k); });
+        var kb = Object.keys(order).find(function(k) { return lb.includes(k); });
+        return (order[ka] ?? 99) - (order[kb] ?? 99);
+      });
+    });
+  }
+
+  function handleFetchProps() {
+    var bridge = bridgeRef.current;
+    if (!bridge || !bridge.isConnected) {
+      showToast('Connect UE first to browse props.', 'warn');
+      return;
+    }
+    var paths = (config.propSearchPaths || '/Game/Gameplay/Stations,/Game/Art/Props/Stations')
+      .split(',').map(function(p) { return p.trim(); }).filter(Boolean);
+    bridge.listStationProps(paths).then(function(result) {
+      setProps(result || []);
+      if (!result || result.length === 0) showToast('No static/skeletal meshes found in those paths.', 'warn');
+    }).catch(function(err) {
+      showToast('Prop scan failed: ' + (err.message || err), 'error');
+    });
+  }
+
+  function handleAssignProp(clipId, propPath, propNameVal) {
+    setSequence(function(prev) {
+      return prev.map(function(c) {
+        if (c.clipId !== clipId) return c;
+        var hasOverlay = !!c.propOverlay;
+        return {
+          ...c,
+          propPath,
+          propName: propNameVal,
+          propOverlay: hasOverlay ? c.propOverlay : { x: 0.1, y: 0.1, w: 0.3, h: 0.4, rotation: 0 },
+        };
+      });
+    });
+    setShowPropPicker(false);
+    setPendingClipId(null);
+  }
+
+  function handleRemoveProp(clipId) {
+    setSequence(function(prev) {
+      return prev.map(function(c) {
+        if (c.clipId !== clipId) return c;
+        var n = { ...c }; delete n.propPath; delete n.propName; delete n.propOverlay; return n;
+      });
+    });
+  }
+
+  function handlePropOverlayChange(clipId, overlay) {
+    setSequence(function(prev) {
+      return prev.map(function(c) { return c.clipId === clipId ? { ...c, propOverlay: overlay } : c; });
+    });
   }
 
   function handleExportSequenceJson() {
@@ -1636,57 +1851,113 @@ export default function AnimationViewerView() {
 
       {/* Sequence tab */}
       {tab === 'sequence' && (
-        <div style={{ ...S.body, flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', background: '#1e293b', borderBottom: '1px solid #334155', flexShrink: 0 }}>
+        <div style={{ ...S.body, flexDirection: 'column', overflow: 'hidden', position: 'relative' }}>
+          {/* Header */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', background: '#1e293b', borderBottom: '1px solid #334155', flexShrink: 0, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 14, fontWeight: 700, color: '#e2e8f0' }}><W k="Sequence Builder" /></span>
-            <span style={{ fontSize: 12, color: '#64748b' }}>{sequence.length} animation{sequence.length !== 1 ? 's' : ''}</span>
+            <span style={{ fontSize: 12, color: '#64748b' }}>{sequence.length} clip{sequence.length !== 1 ? 's' : ''}</span>
+            <span style={{ fontSize: 11, color: sequence.filter(function(c) { return c.videoPath; }).length > 0 ? '#4ade80' : '#475569' }}>
+              {sequence.filter(function(c) { return c.videoPath; }).length} with video
+            </span>
             <div style={{ flex: 1 }} />
+            {sequence.length > 1 && (
+              <button onClick={handleSortBySlot} style={S.btn('ghost')} title="Sort by TrIn → Idle → TrOut order">⇅ Sort Slot</button>
+            )}
             {sequence.length > 0 && (
               <>
-                <button onClick={handlePlaySequence} style={S.btn('primary')}>▶ Preview (Video)</button>
-                {ueStatus === 'connected' && (
-                  <button onClick={function() {
-                    var bridge = bridgeRef.current; if (!bridge) return;
-                    var delay = 0;
-                    for (var clip of sequence) {
-                      var found = ueAssets.find(function(a) { return a.name === clip.animRaw; });
-                      if (!found) continue;
-                      (function(path, d) { setTimeout(function() { bridge.playAnimationInUE(path, config.skeletonPath || ''); }, d); })(found.path, delay);
-                      delay += 4000;
-                    }
-                  }} style={S.btn('ghost')}>▶ Play in UE</button>
+                <button onClick={handlePlaySequence} style={S.btn('primary')}>▶ Play Sequence</button>
+                {ueStatus === 'connected' && props.length === 0 && (
+                  <button onClick={handleFetchProps} style={S.btn('ghost')} title="Fetch props from UE">⬡ Load Props</button>
                 )}
-                <button onClick={handleExportSequenceJson} style={S.btn('ghost')}>↓ Export JSON</button>
-                <button onClick={function() { setSequence([]); }} style={S.btn('danger')}>Clear</button>
+                <button onClick={handleExportSequenceJson} style={S.btn('ghost')}>↓ JSON</button>
+                <button onClick={function() { setSequence([]); setSeqPlaying(false); setPreviewVideoSrc(null); }} style={S.btn('danger')}>Clear</button>
               </>
             )}
           </div>
 
-          {previewVideoSrc && seqPlaying && (
-            <div style={{ height: 220, padding: '0 16px 10px', flexShrink: 0 }}>
-              <VideoPreviewPanel src={previewVideoSrc} title={previewTitle} onClose={function() { setPreviewVideoSrc(null); setSeqPlaying(false); }} />
+          {/* Sequence video preview (plays through all clips with video) */}
+          {seqPlaying && previewVideoSrc && (
+            <div style={{ height: 260, padding: '0 16px 10px', flexShrink: 0 }}>
+              <VideoPreviewPanel
+                src={previewVideoSrc}
+                title={previewTitle}
+                onEnded={handleSeqEnded}
+                onClose={function() { setPreviewVideoSrc(null); setSeqPlaying(false); setSeqCurrentClip(null); setSeqClips([]); }}
+                propOverlay={seqCurrentClip ? seqCurrentClip.propOverlay : null}
+                propName={seqCurrentClip ? seqCurrentClip.propName : null}
+                onPropOverlayChange={seqCurrentClip ? function(ov) { handlePropOverlayChange(seqCurrentClip.clipId, ov); } : null}
+              />
             </div>
           )}
 
-          <div style={{ flex: 1, overflowX: 'auto', overflowY: 'hidden', padding: 16 }}>
+          {/* Clip list */}
+          <div style={{ flex: 1, overflowX: 'auto', overflowY: 'auto', padding: 16 }}>
             {sequence.length === 0 ? (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#475569', fontSize: 14, textAlign: 'center' }}>
-                Add non-parented animations from the Catalog to build a sequence.<br />
-                <span style={{ fontSize: 12, display: 'block', marginTop: 6 }}>Click "+ Add to Sequence" or "+Seq" on any animation entry.</span>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100%', color: '#475569', fontSize: 14, textAlign: 'center', gap: 8 }}>
+                <span>Add animations from the Catalog to build a stitch sequence.</span>
+                <span style={{ fontSize: 12 }}>Click "+ Seq" on any animation entry, or use "Add All to Seq" on an ARK.</span>
               </div>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 20, padding: '8px 4px', minHeight: 90 }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 24, padding: '8px 4px 8px', minHeight: 110 }}>
                 {sequence.map(function(clip, idx) {
                   return (
                     <SequenceClip key={clip.clipId} clip={clip} index={idx} total={sequence.length}
                       onRemove={function(i) { setSequence(function(prev) { return prev.filter(function(_, j) { return j !== i; }); }); }}
                       onDragStart={handleSeqDragStart}
-                      isDragging={dragFrom === idx} />
+                      isDragging={dragFrom === idx}
+                      onAssignProp={function(clipId) { setPendingClipId(clipId); setShowPropPicker(true); if (props.length === 0 && ueStatus === 'connected') handleFetchProps(); }}
+                      onRemoveProp={handleRemoveProp}
+                    />
                   );
                 })}
               </div>
             )}
           </div>
+
+          {/* Prop picker modal */}
+          {showPropPicker && (
+            <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
+              <div style={{ background: '#1e293b', borderRadius: 10, border: '1px solid #334155', width: 420, maxHeight: 480, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                <div style={{ padding: '12px 16px', borderBottom: '1px solid #334155', display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 13 }}>Assign Prop</span>
+                  <div style={{ flex: 1 }} />
+                  <button onClick={function() { setShowPropPicker(false); setPendingClipId(null); }}
+                    style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 18 }}>×</button>
+                </div>
+                <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
+                  <input value={propSearch} onChange={function(e) { setPropSearch(e.target.value); }}
+                    placeholder="Search props…"
+                    style={{ width: '100%', background: '#0f172a', border: '1px solid #334155', borderRadius: 5, color: '#e2e8f0', padding: '6px 10px', fontSize: 12 }} />
+                </div>
+                <div style={{ flex: 1, overflowY: 'auto' }}>
+                  {ueStatus !== 'connected' ? (
+                    <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
+                      Connect UE to browse props.<br />
+                      <button onClick={handleFetchProps} style={{ ...S.btn('ghost'), marginTop: 10 }}>⬡ Fetch Props from UE</button>
+                    </div>
+                  ) : props.length === 0 ? (
+                    <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
+                      <button onClick={handleFetchProps} style={S.btn('ghost')}>⬡ Fetch Props from UE</button>
+                    </div>
+                  ) : (
+                    (propSearch ? props.filter(function(p) { return p.name.toLowerCase().includes(propSearch.toLowerCase()); }) : props)
+                      .map(function(p) {
+                        return (
+                          <div key={p.path} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', borderBottom: '1px solid #0f172a', cursor: 'pointer' }}
+                            onMouseEnter={function(e) { e.currentTarget.style.background = '#263148'; }}
+                            onMouseLeave={function(e) { e.currentTarget.style.background = 'none'; }}>
+                            <span style={{ flex: 1, fontSize: 12, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                            <span style={{ fontSize: 10, color: '#64748b', background: '#0f172a', borderRadius: 3, padding: '1px 5px', flexShrink: 0 }}>{p.type === 'SkeletalMesh' ? 'SK' : 'SM'}</span>
+                            <button onClick={function() { handleAssignProp(pendingClipId, p.path, p.name); }}
+                              style={{ ...S.btn('primary'), fontSize: 11, padding: '3px 10px' }}>Assign</button>
+                          </div>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

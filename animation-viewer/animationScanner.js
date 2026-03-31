@@ -14,7 +14,7 @@
 // Constants from naming conventions
 // ---------------------------------------------------------------------------
 
-const PREFIXES = ['DA', 'VPAK', 'ARK', 'SR'];
+const PREFIXES = ['DA', 'ARK', 'SR'];
 
 // All known station types (sit, stand, prone, slide variants, compound transitions).
 // The parser does NOT reject unknown types — this list is used for display
@@ -111,7 +111,7 @@ function isLikelyParented(anmClassification) {
 }
 
 // Asset name prefixes that indicate UE station assets
-const UE_ASSET_PREFIXES_RE = /^(DA_|VPAK_|ARK_|SR_)/i;
+const UE_ASSET_PREFIXES_RE = /^(DA_|ARK_|SR_)/i;
 
 // ---------------------------------------------------------------------------
 // Scoring tables (from animation-scoring.mdc)
@@ -477,22 +477,13 @@ async function scanAnimations(contentRoot, onProgress) {
       if (!arkMap[baseName]) {
         arkMap[baseName] = {
           name: baseName, parsed, filePath: f.path,
-          subAnims: [], linkedVpak: null, linkedDa: null,
+          subAnims: [], linkedDa: null,
         };
       }
     } else if (parsed.prefix === 'DA') {
       if (!behaviorMap[baseName]) {
-        behaviorMap[baseName] = { name: baseName, parsed, filePath: f.path, vpaks: [], arks: [] };
+        behaviorMap[baseName] = { name: baseName, parsed, filePath: f.path, arks: [] };
       }
-    } else if (parsed.prefix === 'VPAK') {
-      const arkEquiv = baseName.replace(/^VPAK_/, 'ARK_');
-      if (!arkMap[arkEquiv]) {
-        arkMap[arkEquiv] = {
-          name: arkEquiv, parsed: parseAssetName(arkEquiv), filePath: null,
-          subAnims: [], linkedVpak: null, linkedDa: null,
-        };
-      }
-      arkMap[arkEquiv].linkedVpak = f.path;
     }
   }
 

@@ -54,6 +54,38 @@ else:
     _result = json.dumps({'error': 'Asset not found'})
 `.trim(),
 
+  /**
+   * List StaticMesh and SkeletalMesh assets under the given UE content paths.
+   * Used for the prop browser.
+   * @param {string[]} searchPaths  UE content paths, e.g. ['/Game/Gameplay/Stations']
+   */
+  listStationProps: (searchPaths) => `
+import unreal, json
+PATHS = ${JSON.stringify(searchPaths || ['/Game/Gameplay/Stations', '/Game/Art/Props/Stations'])}
+MESH_CLASSES = {'StaticMesh', 'SkeletalMesh'}
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+result = []
+seen = set()
+for sp in PATHS:
+    try:
+        assets = ar.get_assets_by_path(sp, True)
+        for a in assets:
+            cls = str(a.asset_class_path.asset_name)
+            if cls not in MESH_CLASSES:
+                continue
+            pkg = str(a.package_name)
+            name = str(a.asset_name)
+            key = pkg + '.' + name
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append({'name': name, 'path': key, 'type': cls})
+    except:
+        pass
+result.sort(key=lambda x: x['name'])
+_result = json.dumps(result)
+`.trim(),
+
   /** List all SkeletalMesh assets for skeleton selection */
   listSkeletons: () => `
 import unreal, json
@@ -922,6 +954,14 @@ class UERemoteBridge {
 
   async listSkeletons() {
     return this.executePythonJson(PY.listSkeletons(), this._defaultOutPath());
+  }
+
+  /**
+   * List static and skeletal mesh prop assets from UE content paths.
+   * @param {string[]} searchPaths  e.g. ['/Game/Gameplay/Stations']
+   */
+  async listStationProps(searchPaths) {
+    return this.executePythonJson(PY.listStationProps(searchPaths), this._defaultOutPath());
   }
 
   async playAnimationInUE(animAssetPath, skeletonPath) {
