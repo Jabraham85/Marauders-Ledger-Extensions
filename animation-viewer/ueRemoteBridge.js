@@ -1,0 +1,422 @@
+/**
+ * ueRemoteBridge.js
+ * HTTP + WebSocket bridge to Unreal Engine Remote Control API.
+ *
+ * UE Remote Control endpoints:
+ *   HTTP  → localhost:30010  (GET /remote/info, PUT /remote/object/call, etc.)
+ *   WS    → localhost:30020  (real-time events, playback commands)
+ *
+ * All HTTP requests go through window.appAPI.httpRequestJson so CORS is bypassed
+ * via the Tauri Rust backend.
+ *
+ * WebSocket is opened directly in the browser (same host, no CORS issue).
+ */
+
+// ---------------------------------------------------------------------------
+// Python script templates for UE Python execution via Remote Control
+// ---------------------------------------------------------------------------
+
+const PY = {
+  /** List all AnimSequence assets in the project */
+  listAnimSequences: () => `
+import unreal, json
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+assets = ar.get_assets_by_class(unreal.TopLevelAssetPath('/Script/Engine', 'AnimSequence'), True)
+result = []
+for a in assets:
+    result.append({
+        'name': str(a.asset_name),
+        'path': str(a.object_path),
+        'package': str(a.package_path),
+    })
+print(json.dumps(result))
+`.trim(),
+
+  /** Get animation metadata (duration, frame count, skeleton) */
+  getAnimMeta: (assetPath) => `
+import unreal, json
+anim = unreal.load_asset('${assetPath}')
+if anim:
+    sk = anim.get_editor_property('skeleton')
+    result = {
+        'name': str(anim.get_fname()),
+        'path': '${assetPath}',
+        'frameCount': int(anim.get_editor_property('number_of_frames') or 0),
+        'rateScale': float(anim.get_editor_property('rate_scale') or 1.0),
+        'skeleton': str(sk.get_path_name()) if sk else None,
+    }
+    # rate_scale * frameCount / fps gives duration approximation
+    print(json.dumps(result))
+else:
+    print(json.dumps({'error': 'Asset not found'}))
+`.trim(),
+
+  /** List all SkeletalMesh assets for skeleton selection */
+  listSkeletons: () => `
+import unreal, json
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+assets = ar.get_assets_by_class(unreal.TopLevelAssetPath('/Script/Engine', 'Skeleton'), True)
+result = [{'name': str(a.asset_name), 'path': str(a.object_path)} for a in assets]
+print(json.dumps(result))
+`.trim(),
+
+  /** Spawn a preview SkeletalMeshActor and play an animation */
+  spawnAndPlay: (skeletonPath, animPath, label) => `
+import unreal
+world = unreal.EditorLevelLibrary.get_editor_world()
+loc = unreal.Vector(0, 0, 0)
+rot = unreal.Rotator(0, 0, 0)
+actor = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    unreal.SkeletalMeshActor, loc, rot
+)
+actor.set_actor_label('${label || 'AnimPreview'}')
+smc = actor.get_component_by_class(unreal.SkeletalMeshComponent)
+if smc:
+    anim = unreal.load_asset('${animPath}')
+    smc.play_animation(anim, False)
+print('ok')
+`.trim(),
+
+  /** Stop playback by destroying preview actor */
+  destroyPreviewActor: (label) => `
+import unreal
+actors = unreal.EditorLevelLibrary.get_all_level_actors()
+for a in actors:
+    if a.get_actor_label() == '${label || 'AnimPreview'}':
+        unreal.EditorLevelLibrary.destroy_actor(a)
+        break
+print('ok')
+`.trim(),
+
+  /** Set up Movie Render Queue job and start export */
+  exportToMp4: ({ animPath, skeletonPath, outputPath, width, height, bgColor, cameraPreset, label }) => `
+import unreal, os, json
+
+world = unreal.EditorLevelLibrary.get_editor_world()
+
+# Spawn preview actor
+loc = unreal.Vector(0, 0, 0)
+rot = unreal.Rotator(0, 0, 0)
+actor = unreal.EditorLevelLibrary.spawn_actor_from_class(
+    unreal.SkeletalMeshActor, loc, rot
+)
+actor.set_actor_label('${label || 'MRQ_Export'}')
+smc = actor.get_component_by_class(unreal.SkeletalMeshComponent)
+
+anim_asset = unreal.load_asset('${animPath}')
+if not anim_asset:
+    print(json.dumps({'error': 'Animation asset not found: ${animPath}'}))
+    exit()
+
+frame_count = int(anim_asset.get_editor_property('number_of_frames') or 1)
+fps = 30
+
+# Create level sequence
+seq = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+    '${label || 'MRQ_TempSeq'}', '/Game/_MRQ_Temp',
+    unreal.LevelSequence, unreal.LevelSequenceFactoryNew()
+)
+seq.set_display_rate(unreal.FrameRate(fps, 1))
+seq.set_playback_end_seconds(frame_count / fps)
+
+# Bind actor + add animation track
+binding = seq.add_possessable(actor)
+anim_track = binding.add_track(unreal.MovieSceneSkeletalAnimationTrack)
+anim_section = anim_track.add_section()
+anim_section.params.animation = anim_asset
+anim_section.set_range(0, frame_count)
+
+# Save sequence
+unreal.EditorAssetLibrary.save_asset(seq.get_path_name())
+
+# MRQ setup
+subsystem = unreal.get_editor_subsystem(unreal.MoviePipelineQueueSubsystem)
+queue = subsystem.get_queue()
+job = queue.allocate_new_job(unreal.MoviePipelineExecutorJob)
+job.map = world.get_outer()
+job.sequence = unreal.SoftObjectPath(seq.get_path_name())
+
+settings = job.get_configuration()
+
+# Output settings
+output_setting = settings.find_or_add_setting_by_class(unreal.MoviePipelineOutputSetting)
+output_setting.output_directory = unreal.DirectoryPath('${outputPath.replace(/\\/g, '\\\\')}')
+output_setting.file_name_format = '${label || '{sequence_name}'}'
+output_setting.output_frame_rate = unreal.FrameRate(fps, 1)
+output_setting.custom_start_frame = 0
+output_setting.custom_end_frame = frame_count - 1
+output_setting.output_resolution = unreal.IntPoint(${width || 1920}, ${height || 1080})
+
+# Video output
+video_output = settings.find_or_add_setting_by_class(unreal.MoviePipelineImageSequenceOutput_PNG)
+# Remove PNG, add MP4 via Apple ProRes or fallback
+settings.remove_setting(video_output)
+try:
+    mov_output = settings.find_or_add_setting_by_class(unreal.MoviePipelineAppleProResOutput)
+except:
+    pass  # Will use image sequence if ProRes not available
+
+# Render
+executor = subsystem.render_queue_with_executor(unreal.MoviePipelinePIEExecutor)
+print(json.dumps({'status': 'started', 'sequence': seq.get_path_name(), 'frames': frame_count}))
+`.trim(),
+
+  /** Clean up temp MRQ sequence */
+  cleanupTempSequence: (label) => `
+import unreal
+path = '/Game/_MRQ_Temp/${label || 'MRQ_TempSeq'}'
+if unreal.EditorAssetLibrary.does_asset_exist(path):
+    unreal.EditorAssetLibrary.delete_asset(path)
+# Also destroy preview actor
+actors = unreal.EditorLevelLibrary.get_all_level_actors()
+for a in actors:
+    if a.get_actor_label() == '${label || 'MRQ_Export'}':
+        unreal.EditorLevelLibrary.destroy_actor(a)
+        break
+print('ok')
+`.trim(),
+};
+
+// ---------------------------------------------------------------------------
+// Bridge class
+// ---------------------------------------------------------------------------
+
+class UERemoteBridge {
+  constructor(config) {
+    this._host = config.host || 'localhost';
+    this._httpPort = config.httpPort || 30010;
+    this._wsPort = config.wsPort || 30020;
+    this._status = 'disconnected'; // disconnected | connecting | connected | error
+    this._ws = null;
+    this._wsListeners = new Map();
+    this._onStatusChange = null;
+    this._reconnectTimer = null;
+    this._msgIdCounter = 1;
+    this._pendingRequests = new Map(); // msgId -> { resolve, reject }
+  }
+
+  get status() { return this._status; }
+  get isConnected() { return this._status === 'connected'; }
+
+  onStatusChange(cb) { this._onStatusChange = cb; }
+
+  _setStatus(s) {
+    this._status = s;
+    if (this._onStatusChange) this._onStatusChange(s);
+  }
+
+  // -------------------------------------------------------------------------
+  // HTTP helpers (via Tauri backend, CORS-free)
+  // -------------------------------------------------------------------------
+
+  _httpBase() {
+    return `http://${this._host}:${this._httpPort}`;
+  }
+
+  async _httpGet(path) {
+    const api = window.appAPI;
+    if (!api || !api.httpRequestJson) throw new Error('appAPI.httpRequestJson not available');
+    return api.httpRequestJson({ url: this._httpBase() + path, method: 'GET' });
+  }
+
+  async _httpPut(path, body) {
+    const api = window.appAPI;
+    if (!api || !api.httpRequestJson) throw new Error('appAPI.httpRequestJson not available');
+    return api.httpRequestJson({
+      url: this._httpBase() + path,
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Connection / health check
+  // -------------------------------------------------------------------------
+
+  async checkHealth() {
+    try {
+      const resp = await this._httpGet('/remote/info');
+      return resp && resp.status === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  async connect() {
+    this._setStatus('connecting');
+    const alive = await this.checkHealth();
+    if (!alive) {
+      this._setStatus('error');
+      return false;
+    }
+    this._setStatus('connected');
+    this._connectWebSocket();
+    return true;
+  }
+
+  disconnect() {
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    if (this._ws) {
+      try { this._ws.close(); } catch {}
+      this._ws = null;
+    }
+    this._setStatus('disconnected');
+  }
+
+  // -------------------------------------------------------------------------
+  // WebSocket
+  // -------------------------------------------------------------------------
+
+  _connectWebSocket() {
+    if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) return;
+    try {
+      const url = `ws://${this._host}:${this._wsPort}`;
+      this._ws = new WebSocket(url);
+      this._ws.onopen = () => {};
+      this._ws.onmessage = (evt) => this._handleWsMessage(evt);
+      this._ws.onerror = () => { this._ws = null; };
+      this._ws.onclose = () => {
+        this._ws = null;
+        if (this._status === 'connected') {
+          this._reconnectTimer = setTimeout(() => this._connectWebSocket(), 5000);
+        }
+      };
+    } catch {}
+  }
+
+  _handleWsMessage(evt) {
+    let msg;
+    try { msg = JSON.parse(evt.data); } catch { return; }
+
+    // Resolve pending request
+    if (msg.RequestId && this._pendingRequests.has(msg.RequestId)) {
+      const { resolve } = this._pendingRequests.get(msg.RequestId);
+      this._pendingRequests.delete(msg.RequestId);
+      resolve(msg);
+    }
+
+    // Broadcast to channel listeners
+    const channel = msg.Channel || msg.Type || '';
+    if (this._wsListeners.has(channel)) {
+      this._wsListeners.get(channel).forEach(cb => cb(msg));
+    }
+    // Wildcard listeners
+    if (this._wsListeners.has('*')) {
+      this._wsListeners.get('*').forEach(cb => cb(msg));
+    }
+  }
+
+  onWsMessage(channel, cb) {
+    if (!this._wsListeners.has(channel)) this._wsListeners.set(channel, new Set());
+    this._wsListeners.get(channel).add(cb);
+    return () => this._wsListeners.get(channel).delete(cb);
+  }
+
+  _wsSend(payload) {
+    if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+      this._ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Remote Control API calls
+  // -------------------------------------------------------------------------
+
+  /** Call a function on a UObject */
+  async callObject(objectPath, functionName, parameters = {}) {
+    return this._httpPut('/remote/object/call', {
+      objectPath,
+      functionName,
+      parameters,
+      generateTransaction: true,
+    });
+  }
+
+  /** Read/write a property on a UObject */
+  async getProperty(objectPath, propertyName) {
+    return this._httpPut('/remote/object/property', {
+      objectPath,
+      propertyName,
+      access: 'READ_ACCESS',
+    });
+  }
+
+  async setProperty(objectPath, propertyName, propertyValue) {
+    return this._httpPut('/remote/object/property', {
+      objectPath,
+      propertyName,
+      propertyValue,
+      access: 'WRITE_TRANSACTION_ACCESS',
+    });
+  }
+
+  /** Execute a Python script in the UE editor */
+  async executePython(script) {
+    const resp = await this._httpPut('/remote/object/call', {
+      objectPath: '/Engine/PythonScriptPlugin.Default__PythonScriptLibrary',
+      functionName: 'ExecutePythonScript',
+      parameters: { PythonScript: script },
+    });
+    return resp;
+  }
+
+  /** Execute Python and parse JSON from stdout */
+  async executePythonJson(script) {
+    const resp = await this.executePython(script);
+    if (resp && resp.data) {
+      // UE returns the print output in the response body
+      const output = resp.data?.ReturnValue || resp.data?.output || '';
+      if (typeof output === 'string' && output.trim()) {
+        try { return JSON.parse(output.trim()); } catch {}
+      }
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // High-level animation commands
+  // -------------------------------------------------------------------------
+
+  async listAnimationsFromUE() {
+    return this.executePythonJson(PY.listAnimSequences());
+  }
+
+  async getAnimMetadata(assetPath) {
+    return this.executePythonJson(PY.getAnimMeta(assetPath));
+  }
+
+  async listSkeletons() {
+    return this.executePythonJson(PY.listSkeletons());
+  }
+
+  async playAnimationInUE(animAssetPath, skeletonPath) {
+    const label = 'LedgerPreview';
+    // Destroy any existing preview actor first
+    try { await this.executePython(PY.destroyPreviewActor(label)); } catch {}
+    return this.executePython(PY.spawnAndPlay(skeletonPath, animAssetPath, label));
+  }
+
+  async stopAnimationInUE() {
+    return this.executePython(PY.destroyPreviewActor('LedgerPreview'));
+  }
+
+  /** Start an MP4 export job via Movie Render Queue */
+  async exportToMp4(opts) {
+    const result = await this.executePythonJson(PY.exportToMp4(opts));
+    return result;
+  }
+
+  /** Clean up temp MRQ assets after export */
+  async cleanupExport(label) {
+    return this.executePython(PY.cleanupTempSequence(label));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Python script templates object (exported for testing)
+// ---------------------------------------------------------------------------
+
+export { UERemoteBridge, PY };

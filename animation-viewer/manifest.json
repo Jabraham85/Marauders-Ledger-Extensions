@@ -1,0 +1,20 @@
+{
+  "id": "animation-viewer",
+  "name": "Animation Viewer",
+  "version": "1.0.0",
+  "description": "Browse, preview, and sequence UE animation assets. Scans the local Content folder, matches video exports, connects to UE Remote Control for live preview and one-click MP4 export via Movie Render Queue.",
+  "author": "WB Games Studio",
+  "category": "tools",
+  "icon": "activity",
+  "defaultEnabled": false,
+  "dependencies": [],
+  "provides": {
+    "view": {
+      "id": "animation-viewer",
+      "label": "Animation Viewer"
+    },
+    "entries": {
+      "view": "AnimationViewerView.jsx"
+    }
+  }
+}

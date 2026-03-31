@@ -49,7 +49,7 @@
                            "id":  "gameDesign",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\gameDesign",
                            "defaultEnabled":  true,
-                           "version":  "2.5.3",
+                           "version":  "2.5.6",
                            "category":  "views",
                            "description":  "Game Design Board v2.5.1: UE Blueprint-style pins + bezier edges, reroute waypoints (double-click wire to add, drag to reposition, right-click to remove).",
                            "author":  "WB Games Studio",
@@ -180,7 +180,7 @@
                            "id":  "avalanche-jira",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\avalanche-jira",
                            "defaultEnabled":  false,
-                           "version":  "3.4.0",
+                           "version":  "3.5.2",
                            "category":  "integrations",
                            "description":  "Jira template and ticket workflow from Avalanche: fetch, list, Kanban, edit, and sync with the same field mapping as the desktop app.",
                            "author":  "Your Name",
@@ -206,9 +206,9 @@
                            "id":  "ai",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\ai",
                            "defaultEnabled":  false,
-                           "version":  "2.9.0",
+                           "version":  "2.9.1",
                            "category":  "ai",
-                           "description":  "Multi-format LLM client supporting Ollama, OpenAI, and custom endpoints. RAG-aware chat with professor agent routing, extended search mode, Deep Dive, and cost estimation. Every response shows \u201CFormat as Board\u201D and \u201CFormat as Mission\u201D buttons to convert grounded answers without a separate RAG query.",
+                           "description":  "Multi-format LLM client supporting Ollama, OpenAI, and custom endpoints. RAG-aware chat with professor agent routing, extended search mode, Deep Dive, and cost estimation. Every response shows “Format as Board” and “Format as Mission” buttons to convert grounded answers without a separate RAG query.",
                            "author":  "WB Games Studio",
                            "name":  "AI Assistant",
                            "provides":  {
@@ -274,7 +274,7 @@
                            "defaultEnabled":  false,
                            "version":  "1.1.0",
                            "category":  "ai",
-                           "description":  "Syncs 5000+ characters, 300+ spells, and 160+ potions from the Wizarding World into the RAG index. Data persists across restarts \u2014 one sync is all you need.",
+                           "description":  "Syncs 5000+ characters, 300+ spells, and 160+ potions from the Wizarding World into the RAG index. Data persists across restarts — one sync is all you need.",
                            "author":  "WB Games Studio",
                            "name":  "Harry Potter Lore (Potter DB)",
                            "provides":  {
@@ -376,7 +376,7 @@
                            "id":  "cue-tracker",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\cue-tracker",
                            "defaultEnabled":  false,
-                           "version": "3.3.8",
+                           "version":  "3.3.8",
                            "category":  "tools",
                            "description":  "GrudgeDB v3. Music cue SSOT â€” Groups + Cues tabs, per-version Variants (stems/segments), multi-reviewer Review, References overlay. Optional: Game Design Board integration.",
                            "author":  "WB Games Audio",
@@ -468,6 +468,30 @@
                                                      }
                                         },
                            "manifestPath":  "S:\\JoseAbraham\\extensions\\quick-links\\manifest.json",
+                           "dependencies":  [
+
+                                            ],
+                           "icon":  "activity"
+                       },
+                       {
+                           "id":  "animation-viewer",
+                           "dirPath":  "S:\\JoseAbraham\\extensions\\animation-viewer",
+                           "defaultEnabled":  false,
+                           "version":  "1.0.0",
+                           "category":  "tools",
+                           "description":  "Browse, preview, and sequence UE animation assets. Scans the local Content folder, matches video exports, connects to UE Remote Control for live preview and one-click MP4 export via Movie Render Queue.",
+                           "author":  "WB Games Studio",
+                           "name":  "Animation Viewer",
+                           "provides":  {
+                                            "entries":  {
+                                                            "view":  "AnimationViewerView.jsx"
+                                                        },
+                                            "view":  {
+                                                         "id":  "animation-viewer",
+                                                         "label":  "Animation Viewer"
+                                                     }
+                                        },
+                           "manifestPath":  "S:\\JoseAbraham\\extensions\\animation-viewer\\manifest.json",
                            "dependencies":  [
 
                                             ],
