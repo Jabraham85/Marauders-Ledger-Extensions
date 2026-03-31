@@ -648,16 +648,22 @@ class UERemoteBridge {
   /** Execute a Python script in the UE editor */
   async executePython(script) {
     const objectPath = await this._resolvePythonPath();
-    // Always request _result back via PythonOutputs so callers can read it.
-    // Scripts that set _result = '...' will have it returned in PythonOutputs[0].Output.
-    // Scripts that don't set _result still work (Output will be empty / default).
+    // PythonOutputs uses UE's FPythonCommandEx struct.
+    // Correct field names: Command (variable name) → CommandResult (value returned).
+    // UE evaluates the Python expression named in Command and stores it in CommandResult.
     const resp = await this._httpPut('/remote/object/call', {
       objectPath,
       functionName: 'ExecutePythonScript',
       parameters: {
         PythonScript: script,
         PythonInputs: [],
-        PythonOutputs: [{ Output: '', Name: '_result' }],
+        PythonOutputs: [{
+          Command: '_result',
+          CommandFlags: 'None',
+          CommandResult: '',
+          LogOutput: [],
+          FileExecutionScope: 'CommandletClass',
+        }],
       },
       generateTransaction: false,
     });
@@ -683,12 +689,15 @@ class UERemoteBridge {
   /**
    * Execute a Python script and parse its JSON result.
    *
-   * UE Remote Control does NOT return print() stdout in the HTTP response.
-   * Instead, scripts must assign their result to the Python variable `_result`
-   * (as a JSON string), and we request it back via PythonOutputs.
+   * UE Remote Control does NOT capture print() stdout in the HTTP response.
+   * Scripts assign their result to `_result = json.dumps(...)` and we request
+   * it back via PythonOutputs using the FPythonCommandEx struct.
    *
-   * Response shape:
-   *   { PythonOutputs: [{ Name: "_result", Output: "<json string>" }], ReturnValue: true }
+   * UE response shape:
+   *   { PythonOutputs: [{ Command: "_result", CommandResult: "<json>", ... }], ReturnValue: true }
+   *
+   * If UE doesn't support PythonOutputs (older builds), we fall back to
+   * scanning every string field in the response for valid JSON.
    */
   async executePythonJson(script) {
     const resp = await this.executePython(script);
@@ -696,18 +705,32 @@ class UERemoteBridge {
 
     const d = resp.data || resp;
 
-    // PRIMARY: PythonOutputs[0].Output — the correct UE RC mechanism
+    // PRIMARY: PythonOutputs[0].CommandResult — correct FPythonCommandEx field
     const pyOutputs = d?.PythonOutputs || d?.pythonOutputs;
     if (Array.isArray(pyOutputs) && pyOutputs.length > 0) {
-      const out = (pyOutputs[0]?.Output ?? pyOutputs[0]?.output ?? '').toString().trim();
-      if (out && out !== 'None') {
+      const entry = pyOutputs[0];
+      // Try CommandResult first, then other possible field names
+      const cr = entry?.CommandResult ?? entry?.commandResult
+                 ?? entry?.Output ?? entry?.output ?? '';
+      const out = cr.toString().trim();
+      if (out && out !== 'None' && out !== '') {
         try { return JSON.parse(out); } catch {}
+      }
+
+      // LogOutput may contain print() lines as a fallback
+      const log = entry?.LogOutput || entry?.logOutput;
+      if (Array.isArray(log)) {
+        for (const line of log) {
+          const s = (typeof line === 'string' ? line : line?.Output || '').trim();
+          if ((s.startsWith('[') || s.startsWith('{')) && s.length > 2) {
+            try { return JSON.parse(s); } catch {}
+          }
+        }
       }
     }
 
-    // FALLBACK: scan all string fields for anything that looks like JSON
-    // (covers edge cases in older UE RC builds)
-    function walkJson(obj) {
+    // FALLBACK: walk every string field in the response for JSON
+    function walkForJson(obj) {
       if (!obj || typeof obj !== 'object') return null;
       for (const v of Object.values(obj)) {
         if (typeof v === 'string') {
@@ -716,13 +739,13 @@ class UERemoteBridge {
             try { return JSON.parse(s); } catch {}
           }
         } else if (v && typeof v === 'object') {
-          const r = walkJson(v);
+          const r = walkForJson(v);
           if (r !== null) return r;
         }
       }
       return null;
     }
-    return walkJson(d);
+    return walkForJson(d);
   }
 
   /** Reset the cached Python path (call if the plugin was just enabled) */

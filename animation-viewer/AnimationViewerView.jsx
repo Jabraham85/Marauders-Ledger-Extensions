@@ -692,12 +692,13 @@ export default function AnimationViewerView() {
             rawResp = await bridgeRef.current.executePython(
               PY.getArksByCategory(categoryPath, arkFilesPath)
             );
-            // Read _result from PythonOutputs (the correct UE RC mechanism)
+            // Read _result from PythonOutputs[0].CommandResult (FPythonCommandEx)
             var d = (rawResp && rawResp.data) ? rawResp.data : rawResp;
             var pyOuts = d?.PythonOutputs || d?.pythonOutputs;
             var outputText = '';
             if (Array.isArray(pyOuts) && pyOuts.length > 0) {
-              outputText = (pyOuts[0]?.Output ?? pyOuts[0]?.output ?? '').toString().trim();
+              var entry = pyOuts[0];
+              outputText = (entry?.CommandResult ?? entry?.commandResult ?? entry?.Output ?? entry?.output ?? '').toString().trim();
             }
             if (!outputText) {
               // Fallback: scan all string fields for JSON array
