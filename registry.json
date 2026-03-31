@@ -477,7 +477,7 @@
                            "id":  "animation-viewer",
                            "dirPath":  "S:\\JoseAbraham\\extensions\\animation-viewer",
                            "defaultEnabled":  false,
-                           "version":  "1.1.0",
+                           "version":  "1.1.1",
                            "category":  "tools",
                            "description":  "Browse, preview, and sequence UE animation assets. Scans the local Content folder, matches video exports, connects to UE Remote Control for live preview and one-click MP4 export via Movie Render Queue.",
                            "author":  "WB Games Studio",

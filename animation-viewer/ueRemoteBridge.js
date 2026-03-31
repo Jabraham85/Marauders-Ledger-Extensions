@@ -292,6 +292,7 @@ class UERemoteBridge {
     this._reconnectTimer = null;
     this._msgIdCounter = 1;
     this._pendingRequests = new Map(); // msgId -> { resolve, reject }
+    this._pythonObjectPath = null;    // resolved lazily by _resolvePythonPath()
   }
 
   get status() { return this._status; }
@@ -360,6 +361,7 @@ class UERemoteBridge {
       try { this._ws.close(); } catch {}
       this._ws = null;
     }
+    this._pythonObjectPath = null; // re-probe on next connect
     this._setStatus('disconnected');
   }
 
@@ -452,12 +454,59 @@ class UERemoteBridge {
     });
   }
 
+  /**
+   * Probe for the correct Python library object path.
+   * UE4 / early UE5:  /Engine/PythonScriptPlugin.Default__PythonScriptLibrary
+   * UE5 (common):     /Script/PythonScriptPlugin.Default__PythonScriptLibrary
+   * UE5 alternate:    /Engine/Python.Default__PythonScriptLibrary
+   * Caches the result so the probe only happens once per connection.
+   */
+  async _resolvePythonPath() {
+    if (this._pythonObjectPath) return this._pythonObjectPath;
+
+    const candidates = [
+      // UE5 standard (most common)
+      '/Script/PythonScriptPlugin.Default__PythonScriptLibrary',
+      // UE4 / UE5 early builds
+      '/Engine/PythonScriptPlugin.Default__PythonScriptLibrary',
+      // Some UE5 builds use this shorter form
+      '/Script/Python.Default__PythonScriptLibrary',
+    ];
+
+    for (const path of candidates) {
+      try {
+        const resp = await this._httpPut('/remote/object/call', {
+          objectPath: path,
+          functionName: 'ExecutePythonScript',
+          parameters: { PythonScript: 'print("ping")' },
+          generateTransaction: false,
+        });
+        // Any non-error response (including empty) means the path is valid
+        if (resp && resp.status !== 404 && !String(resp.data?.error || '').toLowerCase().includes('does not exist')) {
+          this._pythonObjectPath = path;
+          console.log('[UEBridge] Resolved Python path:', path);
+          return path;
+        }
+      } catch {
+        // try next
+      }
+    }
+
+    // Nothing worked — Python plugin likely not enabled
+    throw new Error(
+      'UE Python plugin not found. Enable it via:\n' +
+      'UE → Edit → Plugins → search "Python Editor Script Plugin" → Enable → Restart UE'
+    );
+  }
+
   /** Execute a Python script in the UE editor */
   async executePython(script) {
+    const objectPath = await this._resolvePythonPath();
     const resp = await this._httpPut('/remote/object/call', {
-      objectPath: '/Engine/PythonScriptPlugin.Default__PythonScriptLibrary',
+      objectPath,
       functionName: 'ExecutePythonScript',
       parameters: { PythonScript: script },
+      generateTransaction: false,
     });
     return resp;
   }
@@ -466,13 +515,17 @@ class UERemoteBridge {
   async executePythonJson(script) {
     const resp = await this.executePython(script);
     if (resp && resp.data) {
-      // UE returns the print output in the response body
-      const output = resp.data?.ReturnValue || resp.data?.output || '';
+      const output = resp.data?.ReturnValue || resp.data?.output || resp.data?.PythonScript || '';
       if (typeof output === 'string' && output.trim()) {
         try { return JSON.parse(output.trim()); } catch {}
       }
     }
     return null;
+  }
+
+  /** Reset the cached Python path (call if the plugin was just enabled) */
+  resetPythonPath() {
+    this._pythonObjectPath = null;
   }
 
   // -------------------------------------------------------------------------
