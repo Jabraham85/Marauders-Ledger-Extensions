@@ -1037,6 +1037,7 @@ export default function AnimationViewerView() {
         sitType: ark.sitType,
         slotConfig: ark.slotConfig,
         filePath: anm.filePath,
+        uePath: anm.uePath || null,
         videoPath: videoMap[anm.raw]?.path || null,
       }];
     });
@@ -1058,6 +1059,7 @@ export default function AnimationViewerView() {
         sitType: ark.sitType,
         slotConfig: ark.slotConfig,
         filePath: anm.filePath,
+        uePath: anm.uePath || null,
         videoPath: videoMap[anm.raw]?.path || null,
       };
     });
@@ -1087,7 +1089,8 @@ export default function AnimationViewerView() {
     var mgr = exportMgrRef.current; if (!mgr) return;
     var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
     var enriched = { ...ark, id: ark.name + '__' + anm.raw, name: anm.raw };
-    if (found) enriched.uePath = found.path;
+    // Prefer ueAssets match, fall back to the path already embedded in the connection
+    enriched.uePath = found?.path || anm.uePath || null;
     mgr.enqueue([enriched], buildExportSettings(ark, anm));
     mgr.startQueue();
     setTab('export');
@@ -1103,7 +1106,8 @@ export default function AnimationViewerView() {
     var jobs = ark.nonParentedAnims.map(function(anm) {
       var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
       var e = { ...ark, id: ark.name + '__' + anm.raw, name: anm.raw };
-      if (found) e.uePath = found.path;
+      // Prefer ueAssets match, fall back to the path already embedded in the connection
+      e.uePath = found?.path || anm.uePath || null;
       e._exportSettings = buildExportSettings(ark, anm);
       return e;
     });
@@ -1219,7 +1223,7 @@ export default function AnimationViewerView() {
   function handleExportSequenceJson() {
     var data = sequence.map(function(c) {
       var found = ueAssets.find(function(a) { return a.name === c.animRaw; });
-      return { animName: c.animRaw, animLabel: c.animLabel, arkName: c.arkName, behaviorName: c.behaviorName, sitType: c.sitType, slotConfig: c.slotConfig, uePath: found?.path || null, videoPath: c.videoPath || null };
+      return { animName: c.animRaw, animLabel: c.animLabel, arkName: c.arkName, behaviorName: c.behaviorName, sitType: c.sitType, slotConfig: c.slotConfig, uePath: found?.path || c.uePath || null, videoPath: c.videoPath || null };
     });
     var blob = new Blob([JSON.stringify({ sequence: data, createdAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
     var url = URL.createObjectURL(blob); var a = document.createElement('a');
