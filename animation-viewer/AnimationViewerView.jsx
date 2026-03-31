@@ -696,11 +696,15 @@ export default function AnimationViewerView() {
               script + '\ntry:\n    with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f:\n        _f.write(_result if isinstance(_result, str) else str(_result))\nexcept Exception as _e:\n    pass'
             );
 
-            // Read result file via run_powershell (callTauriCommand not available in extensions)
-            var psResult = await window.appAPI.run_powershell({
-              script: "Get-Content -Path '" + outPath.replace(/'/g, "''") + "' -Raw -Encoding UTF8",
-            });
-            var text = typeof psResult === 'string' ? psResult : (psResult?.stdout || psResult?.output || psResult?.result || '');
+            // Read result file via tauriInvoke('read_text_file') — the correct
+            // Rust command exposed to extensions via window.appAPI.tauriInvoke.
+            var text = '';
+            if (window.appAPI.tauriInvoke) {
+              text = await window.appAPI.tauriInvoke('read_text_file', { path: outPath });
+            } else if (window.appAPI.readLocalFileBase64) {
+              var b64 = await window.appAPI.readLocalFileBase64(outPath);
+              if (b64) text = atob(b64);
+            }
             if (text && text.trim()) ueArkData = JSON.parse(text.trim());
           } catch (pe) {
             parseError = String(pe.message || pe);
@@ -815,8 +819,15 @@ export default function AnimationViewerView() {
         'import json\n_result = json.dumps("PONG")\n' +
         'with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f: _f.write(_result)'
       );
-      var psR = await window.appAPI.run_powershell({ script: "Get-Content -Path '" + outPath.replace(/'/g, "''") + "' -Raw -Encoding UTF8" }).catch(function(e) { return 'READ ERROR: ' + e; });
-      var t1 = typeof psR === 'string' ? psR : (psR?.stdout || psR?.output || JSON.stringify(psR));
+      var t1 = 'READ ERROR: no read API';
+      try {
+        if (window.appAPI.tauriInvoke) {
+          t1 = await window.appAPI.tauriInvoke('read_text_file', { path: outPath });
+        } else if (window.appAPI.readLocalFileBase64) {
+          var _b64 = await window.appAPI.readLocalFileBase64(outPath);
+          t1 = _b64 ? atob(_b64) : 'EMPTY BASE64';
+        }
+      } catch (_re) { t1 = 'READ ERROR: ' + _re; }
       addDebugEntry('ping test — file contents (expect \\"PONG\\")', r1, t1, null);
     } catch (e) {
       addDebugEntry('ping test', null, null, String(e.message || e));
