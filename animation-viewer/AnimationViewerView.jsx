@@ -565,6 +565,15 @@ export default function AnimationViewerView() {
   var [ueStatus, setUeStatus] = useState('disconnected');
   var [ueAssets, setUeAssets] = useState([]);    // raw AnimSequence list from UE
 
+  // Debug state — captures raw UE responses so the user can see what's happening
+  var [debugLog, setDebugLog] = useState([]);   // array of { ts, label, raw, parsed, error }
+  var [showDebug, setShowDebug] = useState(false);
+  function addDebugEntry(label, raw, parsed, error) {
+    setDebugLog(function(prev) {
+      return [{ ts: new Date().toISOString(), label, raw, parsed, error }, ...prev].slice(0, 20);
+    });
+  }
+
   // Catalog UI
   var [searchText, setSearchText] = useState('');
   var [filterCategory, setFilterCategory] = useState('');
@@ -672,24 +681,62 @@ export default function AnimationViewerView() {
           setScanProgress('Fetching ARK connections from UE…');
           var categoryPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
           var arkFilesPath = config.arkFilesUEPath  || CONFIG_DEFAULTS.arkFilesUEPath;
-          var ueArkData = await bridgeRef.current.getArksByCategory(categoryPath, arkFilesPath);
-          if (Array.isArray(ueArkData) && ueArkData.length > 0) {
-            applyArkConnectionsData(result.arks, ueArkData);
-            // Mark all UE-resolved ARKs
-            var resolvedMap = {};
-            for (var ark of result.arks) {
-              if (ark.ueResolved) resolvedMap[ark.id] = true;
+
+          // Run Python and capture the RAW response before any parsing
+          // so debugging shows exactly what UE sends back
+          var rawResp = null;
+          var parseError = null;
+          var ueArkData = null;
+          try {
+            var { PY } = await import('./ueRemoteBridge.js');
+            rawResp = await bridgeRef.current.executePython(
+              PY.getArksByCategory(categoryPath, arkFilesPath)
+            );
+            // Walk every plausible field where UE RC might put stdout
+            var candidates = [];
+            if (rawResp) {
+              var d = rawResp.data || rawResp;
+              candidates = [
+                d?.ReturnValue, d?.returnValue,
+                d?.output, d?.Output,
+                d?.PythonScript, d?.pythonScript,
+                d?.CommandResult, d?.commandResult,
+                d?.body, d?.Body,
+                typeof d === 'string' ? d : null,
+              ];
             }
+            var outputText = candidates.find(function(c) { return typeof c === 'string' && c.trim().startsWith('['); }) || '';
+            if (outputText.trim()) {
+              ueArkData = JSON.parse(outputText.trim());
+            }
+          } catch (pe) {
+            parseError = String(pe.message || pe);
+          }
+
+          addDebugEntry('getArksByCategory', rawResp, ueArkData, parseError);
+          setShowDebug(true);
+
+          if (Array.isArray(ueArkData) && ueArkData.length > 0) {
+            setScanProgress('Applying ' + ueArkData.length + ' ARKs from UE…');
+            applyArkConnectionsData(result.arks, ueArkData);
+            var resolvedMap = {};
+            for (var ark of result.arks) { if (ark.ueResolved) resolvedMap[ark.id] = true; }
             setUeResolvedArks(resolvedMap);
-            // Force catalog re-render
             setScanResult({ ...result, arks: [...result.arks] });
-          } else if (config.autoFetchParentage) {
-            // Fallback: use old parentage-only path
-            await fetchAllParentage(result);
+          } else {
+            var hint = parseError
+              ? 'Parse error: ' + parseError
+              : (!ueArkData
+                  ? 'UE returned null — check Debug panel ↓ for raw response'
+                  : 'UE returned 0 ARKs — verify category path in Settings');
+            setScanError(hint);
+            if (config.autoFetchParentage) await fetchAllParentage(result);
           }
         } catch (ueErr) {
           console.warn('[AnimViewer] UE connections fetch failed:', ueErr);
-          setScanError('UE connections: ' + String(ueErr.message || ueErr));
+          addDebugEntry('getArksByCategory ERROR', null, null, String(ueErr.message || ueErr));
+          setShowDebug(true);
+          setScanError('UE error: ' + String(ueErr.message || ueErr));
         }
       }
     } catch (err) {
@@ -755,6 +802,91 @@ export default function AnimationViewerView() {
       setScanResult(function(prev) { return prev ? { ...prev, arks: [...prev.arks] } : prev; });
     } catch (err) {
       console.warn('[AnimViewer] Single ARK parentage fetch failed:', err);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // UE debug — run a series of escalating tests and show raw responses
+  // -------------------------------------------------------------------------
+  async function handleUeDebug() {
+    var bridge = bridgeRef.current;
+    if (!bridge || !bridge.isConnected) return;
+    setShowDebug(true);
+
+    // Test 1: simplest possible Python — just print a string
+    try {
+      var r1 = await bridge.executePython('print("PING")');
+      addDebugEntry('ping test', r1, null, null);
+    } catch (e) {
+      addDebugEntry('ping test', null, null, String(e.message || e));
+    }
+
+    // Test 2: list the first 3 ARK_Station_ assets without any filtering
+    try {
+      var listScript = [
+        'import unreal, json',
+        'ar = unreal.AssetRegistryHelpers.get_asset_registry()',
+        "assets = ar.get_assets_by_path('/Game/Gameplay/Stations/ARK_Files', True)",
+        "found = [str(a.asset_name) for a in assets if str(a.asset_name).startswith('ARK_Station_')][:5]",
+        'print(json.dumps({"count": len(found), "sample": found}))',
+      ].join('\n');
+      var r2 = await bridge.executePython(listScript);
+      addDebugEntry('list ARK_Station_ (first 5)', r2, null, null);
+    } catch (e) {
+      addDebugEntry('list ARK_Station_ (first 5)', null, null, String(e.message || e));
+    }
+
+    // Test 3: try loading the category asset and check if it resolves
+    try {
+      var catPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
+      var catScript = [
+        'import unreal, json',
+        "cat = unreal.load_asset('" + catPath + "')",
+        'print(json.dumps({"found": cat is not None, "type": str(type(cat).__name__) if cat else None}))',
+      ].join('\n');
+      var r3 = await bridge.executePython(catScript);
+      addDebugEntry('load category asset', r3, null, null);
+    } catch (e) {
+      addDebugEntry('load category asset', null, null, String(e.message || e));
+    }
+
+    // Test 4: load one ARK and dump ALL its editor properties
+    try {
+      var arkPath = config.arkFilesUEPath || CONFIG_DEFAULTS.arkFilesUEPath;
+      var propScript = [
+        'import unreal, json',
+        'ar = unreal.AssetRegistryHelpers.get_asset_registry()',
+        "assets = ar.get_assets_by_path('" + arkPath + "', True)",
+        "ark_data = next((a for a in assets if str(a.asset_name).startswith('ARK_Station_') and 'Category' not in str(a.asset_name) and 'Schema' not in str(a.asset_name) and 'TEMPLATE' not in str(a.asset_name)), None)",
+        'if ark_data:',
+        '    ark = unreal.load_asset(str(ark_data.package_name) + "." + str(ark_data.asset_name))',
+        '    if ark:',
+        '        props = {}',
+        '        for p in ark.get_editor_property.__doc__.split() if ark.get_editor_property.__doc__ else []:',
+        '            pass',
+        '        # Use find_property_data to get property list',
+        '        try:',
+        '            cls = ark.get_class()',
+        '            prop_names = [p.get_name() for p in cls.get_properties_for_blueprint()] if hasattr(cls, "get_properties_for_blueprint") else []',
+        '        except:',
+        '            prop_names = []',
+        '        # Try known property names directly',
+        '        for pname in ["connections","Connections","anim_connections","entries","category","Category","schema","Schema"]:',
+        '            try:',
+        '                v = ark.get_editor_property(pname)',
+        '                props[pname] = str(type(v).__name__) + " len=" + str(len(list(v)) if hasattr(v,"__iter__") and not isinstance(v,str) else -1)',
+        '            except Exception as ex:',
+        '                props[pname] = "ERR:" + str(ex)[:80]',
+        '        print(json.dumps({"ark": str(ark_data.asset_name), "props": props, "known_props": prop_names[:20]}))',
+        '    else:',
+        '        print(json.dumps({"error": "load_asset returned None"}))',
+        'else:',
+        '    print(json.dumps({"error": "no ARK_Station_ assets found at path"}))',
+      ].join('\n');
+      var r4 = await bridge.executePython(propScript);
+      addDebugEntry('inspect ARK properties', r4, null, null);
+    } catch (e) {
+      addDebugEntry('inspect ARK properties', null, null, String(e.message || e));
     }
   }
 
@@ -899,6 +1031,9 @@ export default function AnimationViewerView() {
   var filteredArks = useMemo(function() {
     if (!scanResult) return [];
     var q = searchText.trim().toLowerCase();
+    // Only enforce "root only" filter when at least one ARK HAS root anims —
+    // otherwise the filter would hide every ARK and the catalog looks empty.
+    var anyHasRoot = filterNonParentedOnly && scanResult.arks.some(function(a) { return (a.nonParentedAnims || []).length > 0; });
     return scanResult.arks.filter(function(a) {
       if (filterCategory && a.category !== filterCategory) return false;
       if (filterSitType && (a.stationType || a.sitType) !== filterSitType) return false;
@@ -911,7 +1046,7 @@ export default function AnimationViewerView() {
           (a.characterTag || '')).toLowerCase();
         if (!haystack.includes(q)) return false;
       }
-      if (filterNonParentedOnly && (a.nonParentedAnims || []).length === 0) return false;
+      if (anyHasRoot && (a.nonParentedAnims || []).length === 0) return false;
       return true;
     });
   }, [scanResult, searchText, filterCategory, filterSitType, filterSlot, filterProp, filterStaging, filterNonParentedOnly]);
@@ -1020,12 +1155,18 @@ export default function AnimationViewerView() {
         <button onClick={handleConnectUE} style={S.btn(ueStatus === 'connected' ? 'ghost' : 'primary')}>
           {ueStatus === 'connected' ? 'Disconnect UE' : ueStatus === 'connecting' ? 'Connecting…' : 'Connect UE'}
         </button>
-        {ueStatus === 'connected' && scanResult && (
-          <button onClick={function() { fetchAllParentage(scanResult); }} style={S.btn('ghost')} title="Re-fetch real parentage data from UE for all ARKs">
-            ⟳ Refresh Parentage
+        {ueStatus === 'connected' && (
+          <button onClick={handleUeDebug} style={S.btn('ghost')} title="Run a quick Python test and show raw UE response">
+            🔍 UE Debug
           </button>
         )}
         <div style={{ flex: 1 }} />
+        {debugLog.length > 0 && (
+          <button onClick={function() { setShowDebug(function(v) { return !v; }); }}
+            style={{ ...S.btn('ghost'), fontSize: 11, opacity: 0.8 }}>
+            {showDebug ? '▾ Debug' : '▸ Debug'} ({debugLog.length})
+          </button>
+        )}
         <button onClick={handleScan} disabled={scanning} style={S.btn('violet')}>
           {scanning ? (scanProgress || 'Scanning…') : '⟳ Scan Content'}
         </button>
@@ -1043,6 +1184,75 @@ export default function AnimationViewerView() {
         <div style={{ padding: '8px 16px', background: '#450a0a', color: '#f87171', fontSize: 13, borderBottom: '1px solid #7f1d1d', display: 'flex', alignItems: 'center', gap: 8 }}>
           ⚠ {scanError}
           <button onClick={function() { setScanError(null); }} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', marginLeft: 'auto' }}>×</button>
+        </div>
+      )}
+
+      {/* Debug panel — shows raw UE responses for troubleshooting */}
+      {showDebug && debugLog.length > 0 && (
+        <div style={{ background: '#0a0e1a', borderBottom: '2px solid #7c3aed', maxHeight: 320, overflowY: 'auto' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', borderBottom: '1px solid #1e293b', position: 'sticky', top: 0, background: '#0a0e1a', zIndex: 1 }}>
+            <span style={{ fontSize: 11, fontWeight: 700, color: '#a78bfa', textTransform: 'uppercase', letterSpacing: '0.1em' }}>UE Debug Log</span>
+            <button onClick={function() { setDebugLog([]); setShowDebug(false); }}
+              style={{ marginLeft: 'auto', padding: '1px 7px', fontSize: 10, borderRadius: 3, border: '1px solid #334155', background: 'none', color: '#64748b', cursor: 'pointer' }}>Clear</button>
+            <button onClick={function() { setShowDebug(false); }}
+              style={{ padding: '1px 7px', fontSize: 10, borderRadius: 3, border: '1px solid #334155', background: 'none', color: '#64748b', cursor: 'pointer' }}>Hide</button>
+          </div>
+          {debugLog.map(function(entry, i) {
+            // Find all string fields in the raw response so nothing is hidden
+            var rawFields = [];
+            function collectFields(obj, prefix) {
+              if (!obj || typeof obj !== 'object') return;
+              for (var k of Object.keys(obj)) {
+                var v = obj[k];
+                var label = prefix ? prefix + '.' + k : k;
+                if (typeof v === 'string') rawFields.push({ label, value: v });
+                else if (v && typeof v === 'object') collectFields(v, label);
+              }
+            }
+            collectFields(entry.raw, 'resp');
+
+            return (
+              <div key={i} style={{ borderBottom: '1px solid #1e293b', padding: '8px 12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                  <span style={{ fontSize: 10, fontWeight: 700, color: entry.error ? '#f87171' : '#4ade80', background: entry.error ? '#450a0a' : '#0f2a1a', padding: '1px 6px', borderRadius: 3 }}>
+                    {entry.error ? '✗' : '✓'}
+                  </span>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: '#e2e8f0' }}>{entry.label}</span>
+                  <span style={{ fontSize: 9, color: '#475569', marginLeft: 'auto' }}>{entry.ts.slice(11, 19)}</span>
+                </div>
+
+                {entry.error && (
+                  <div style={{ fontSize: 11, color: '#f87171', fontFamily: 'monospace', background: '#450a0a22', padding: '4px 6px', borderRadius: 3, marginBottom: 4, wordBreak: 'break-all' }}>
+                    ERROR: {entry.error}
+                  </div>
+                )}
+
+                {/* Show every string field in the response */}
+                {rawFields.length > 0 && rawFields.map(function(f, fi) {
+                  return (
+                    <div key={fi} style={{ marginBottom: 2 }}>
+                      <span style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'monospace' }}>{f.label}: </span>
+                      <span style={{ fontSize: 10, color: '#fde68a', fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                        {f.value.length > 400 ? f.value.slice(0, 400) + '…' : f.value || '(empty)'}
+                      </span>
+                    </div>
+                  );
+                })}
+
+                {rawFields.length === 0 && !entry.error && (
+                  <div style={{ fontSize: 10, color: '#475569', fontFamily: 'monospace' }}>
+                    Raw: {JSON.stringify(entry.raw).slice(0, 300) || '(null)'}
+                  </div>
+                )}
+
+                {entry.parsed && (
+                  <div style={{ fontSize: 10, color: '#4ade80', fontFamily: 'monospace', marginTop: 2 }}>
+                    Parsed: {Array.isArray(entry.parsed) ? entry.parsed.length + ' items' : JSON.stringify(entry.parsed).slice(0, 200)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

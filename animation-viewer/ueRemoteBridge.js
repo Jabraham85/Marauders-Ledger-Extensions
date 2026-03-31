@@ -677,12 +677,40 @@ class UERemoteBridge {
   /** Execute Python and parse JSON from stdout */
   async executePythonJson(script) {
     const resp = await this.executePython(script);
-    if (resp && resp.data) {
-      const output = resp.data?.ReturnValue || resp.data?.output || resp.data?.PythonScript || '';
-      if (typeof output === 'string' && output.trim()) {
-        try { return JSON.parse(output.trim()); } catch {}
+    if (!resp) return null;
+
+    const d = resp.data || {};
+
+    // UE5 Remote Control puts print() output in LogOutput, not ReturnValue.
+    // ReturnValue is a boolean (true/false) indicating script success.
+    // Check LogOutput first, then fall back to other known field names.
+    if (Array.isArray(d.LogOutput)) {
+      for (const entry of d.LogOutput) {
+        const text = (entry?.Output || entry?.output || '').trim();
+        if (!text || text === 'ping') continue;
+        try { return JSON.parse(text); } catch { /* not JSON, skip */ }
       }
     }
+
+    // Some UE versions / RC builds return output in these fields as a string
+    const candidates = [d.ReturnValue, d.output, d.PythonScript, d.result];
+    for (const val of candidates) {
+      if (typeof val === 'string' && val.trim()) {
+        try { return JSON.parse(val.trim()); } catch { /* not JSON, skip */ }
+      }
+    }
+
+    // Last resort: scan the raw HTTP body for a JSON array or object
+    const raw = resp.raw || '';
+    if (raw.length > 2) {
+      const arrMatch = raw.match(/(\[[\s\S]*\])/);
+      const objMatch = raw.match(/(\{[\s\S]*\})/);
+      const candidate = arrMatch ? arrMatch[1] : objMatch ? objMatch[1] : null;
+      if (candidate) {
+        try { return JSON.parse(candidate); } catch { /* corrupted */ }
+      }
+    }
+
     return null;
   }
 
