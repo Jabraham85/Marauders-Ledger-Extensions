@@ -937,7 +937,7 @@ class UERemoteBridge {
 
   /** Start an MP4 export job via Movie Render Queue */
   async exportToMp4(opts) {
-    const result = await this.executePythonJson(PY.exportToMp4(opts));
+    const result = await this.executePythonJson(PY.exportToMp4(opts), this._defaultOutPath());
     return result;
   }
 
