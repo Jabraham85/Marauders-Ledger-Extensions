@@ -455,23 +455,26 @@ class UERemoteBridge {
   }
 
   /**
-   * Probe for the correct Python library object path.
-   * UE4 / early UE5:  /Engine/PythonScriptPlugin.Default__PythonScriptLibrary
-   * UE5 (common):     /Script/PythonScriptPlugin.Default__PythonScriptLibrary
-   * UE5 alternate:    /Engine/Python.Default__PythonScriptLibrary
-   * Caches the result so the probe only happens once per connection.
+   * Probe for the correct Python library object path and verify it is
+   * accessible (not blocked by RC project settings).
+   *
+   * Two distinct failure modes:
+   *   "does not exist"          → wrong path / Python plugin not installed
+   *   "cannot be accessed remotely" → path is correct but RC blocks Default__ objects
+   *
+   * When access is blocked we surface a clear fix instruction rather than
+   * silently trying more paths (they all fail the same way).
    */
   async _resolvePythonPath() {
     if (this._pythonObjectPath) return this._pythonObjectPath;
 
     const candidates = [
-      // UE5 standard (most common)
-      '/Script/PythonScriptPlugin.Default__PythonScriptLibrary',
-      // UE4 / UE5 early builds
-      '/Engine/PythonScriptPlugin.Default__PythonScriptLibrary',
-      // Some UE5 builds use this shorter form
-      '/Script/Python.Default__PythonScriptLibrary',
+      '/Script/PythonScriptPlugin.Default__PythonScriptLibrary',   // UE5 standard
+      '/Engine/PythonScriptPlugin.Default__PythonScriptLibrary',   // UE4 / early UE5
+      '/Script/Python.Default__PythonScriptLibrary',               // some UE5 alternates
     ];
+
+    let accessBlocked = false;
 
     for (const path of candidates) {
       try {
@@ -481,21 +484,54 @@ class UERemoteBridge {
           parameters: { PythonScript: 'print("ping")' },
           generateTransaction: false,
         });
-        // Any non-error response (including empty) means the path is valid
-        if (resp && resp.status !== 404 && !String(resp.data?.error || '').toLowerCase().includes('does not exist')) {
-          this._pythonObjectPath = path;
-          console.log('[UEBridge] Resolved Python path:', path);
-          return path;
+
+        const errText = String(
+          resp?.data?.error || resp?.data?.message || resp?.error || ''
+        ).toLowerCase();
+
+        if (errText.includes('cannot be accessed remotely') ||
+            errText.includes('check remote control project settings') ||
+            errText.includes('not allowed')) {
+          // Path exists but RC security is blocking it — same for all candidates,
+          // no point trying more paths.
+          accessBlocked = true;
+          break;
         }
+
+        if (errText.includes('does not exist')) {
+          continue; // try next candidate
+        }
+
+        // No blocking error — path works
+        this._pythonObjectPath = path;
+        console.log('[UEBridge] Resolved Python path:', path);
+        return path;
+
       } catch {
-        // try next
+        // network / parse error — try next
       }
     }
 
-    // Nothing worked — Python plugin likely not enabled
+    if (accessBlocked) {
+      throw new Error(
+        'UE Remote Control is blocking Python calls (Default__ object access denied).\n\n' +
+        'Fix in UE (one-time, ~30 seconds):\n' +
+        '  1. Edit → Project Settings\n' +
+        '  2. Search "Remote Control" in the left panel\n' +
+        '  3. Under "Remote Control API Plugin" enable:\n' +
+        '       ✓ Allow Default Object Remote Access\n' +
+        '  4. In the UE console (backtick `) run:\n' +
+        '       WebControl.RestartServer\n\n' +
+        'If "Allow Default Object Remote Access" is not visible, also enable:\n' +
+        '  Edit → Plugins → search "Python Editor Script Plugin" → tick Enabled\n' +
+        '  then restart UE.'
+      );
+    }
+
     throw new Error(
-      'UE Python plugin not found. Enable it via:\n' +
-      'UE → Edit → Plugins → search "Python Editor Script Plugin" → Enable → Restart UE'
+      'UE Python plugin not found.\n\n' +
+      'Fix:\n' +
+      '  Edit → Plugins → search "Python Editor Script Plugin" → Enable → restart UE'
     );
   }
 
@@ -508,6 +544,22 @@ class UERemoteBridge {
       parameters: { PythonScript: script },
       generateTransaction: false,
     });
+
+    // Surface access-blocked errors even after the path was cached
+    const errText = String(
+      resp?.data?.error || resp?.data?.message || resp?.error || ''
+    ).toLowerCase();
+    if (errText.includes('cannot be accessed remotely') ||
+        errText.includes('check remote control project settings')) {
+      this._pythonObjectPath = null; // invalidate so next call re-probes
+      throw new Error(
+        'UE Remote Control blocked the Python call.\n' +
+        'Enable "Allow Default Object Remote Access" in\n' +
+        'Edit → Project Settings → Remote Control API Plugin,\n' +
+        'then run WebControl.RestartServer in the UE console.'
+      );
+    }
+
     return resp;
   }
 
