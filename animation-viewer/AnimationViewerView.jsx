@@ -39,6 +39,55 @@ function loadConfig() {
 }
 function saveConfig(cfg) { try { localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg)); } catch {} }
 
+// ---------------------------------------------------------------------------
+// Scan cache — persist scan results across sessions so re-scan isn't required
+// every time the extension is opened.
+// ---------------------------------------------------------------------------
+var SCAN_CACHE_KEY = 'animation-viewer/v1/scan-cache';
+
+function loadScanCache() {
+  try {
+    var raw = localStorage.getItem(SCAN_CACHE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch { return null; }
+}
+
+function saveScanCache(scanResult, videoMap, ueResolvedArks, contentRoot) {
+  try {
+    var payload = JSON.stringify({
+      scanResult,
+      videoMap,
+      ueResolvedArks,
+      contentRoot,
+      savedAt: new Date().toISOString(),
+    });
+    // Guard against very large payloads (>4 MB) exceeding localStorage limits.
+    // Average scan with 400 ARKs × 10 anims is ~300-600 KB; 4 MB is a safe ceiling.
+    if (payload.length > 4 * 1024 * 1024) {
+      console.warn('[AnimViewer] Scan cache too large (' + Math.round(payload.length / 1024) + ' KB), skipping persist.');
+      return false;
+    }
+    localStorage.setItem(SCAN_CACHE_KEY, payload);
+    return true;
+  } catch { return false; }
+}
+
+function clearScanCache() {
+  try { localStorage.removeItem(SCAN_CACHE_KEY); } catch {}
+}
+
+function timeAgo(iso) {
+  if (!iso) return '';
+  var diff = Date.now() - new Date(iso).getTime();
+  var m = Math.floor(diff / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + 'm ago';
+  var h = Math.floor(m / 60);
+  if (h < 24) return h + 'h ago';
+  return Math.floor(h / 24) + 'd ago';
+}
+
 /**
  * Pick the right preview skeleton path based on an animation or ARK record.
  * Checks the animation raw name and ARK parsed gender tag.
@@ -551,6 +600,8 @@ export default function AnimationViewerView() {
   var [scanProgress, setScanProgress] = useState('');
   var [scanError, setScanError] = useState(null);
   var [videoMap, setVideoMap] = useState({});    // anmRaw -> { path, score }
+  var [cacheSavedAt, setCacheSavedAt] = useState(null);   // ISO string, null if no cache
+  var [cacheSize, setCacheSize] = useState(0);            // KB
 
   // UE parentage enrichment: arkName -> true (means we've resolved it from UE)
   var [ueResolvedArks, setUeResolvedArks] = useState({});
@@ -632,6 +683,19 @@ export default function AnimationViewerView() {
     }
   }, [config.rcHost, config.rcHttpPort, config.rcWsPort]);
 
+  // Restore persisted scan on mount — so the catalog is immediately populated
+  // without requiring a re-scan after every app restart.
+  useEffect(function() {
+    var cache = loadScanCache();
+    if (!cache || !cache.scanResult) return;
+    setScanResult(cache.scanResult);
+    setVideoMap(cache.videoMap || {});
+    setUeResolvedArks(cache.ueResolvedArks || {});
+    setCacheSavedAt(cache.savedAt || null);
+    var raw = localStorage.getItem(SCAN_CACHE_KEY) || '';
+    setCacheSize(Math.round(raw.length / 1024));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // -------------------------------------------------------------------------
   // Scan
   // -------------------------------------------------------------------------
@@ -677,6 +741,13 @@ export default function AnimationViewerView() {
         }
         setVideoMap(matched);
       }
+
+      // Persist the offline scan immediately (before UE enrichment) so we have
+      // *something* cached even if the UE step fails or times out.
+      saveScanCache(result, config.videoExportsPath ? videoMap : {}, {}, config.contentRoot);
+      var _rawCached = localStorage.getItem(SCAN_CACHE_KEY) || '';
+      setCacheSavedAt(new Date().toISOString());
+      setCacheSize(Math.round(_rawCached.length / 1024));
 
       // If UE is connected, fetch real ARK connections (Entry/Exit/Idle slots)
       // filtered by the configured ARK category. This is the authoritative source
@@ -724,7 +795,14 @@ export default function AnimationViewerView() {
             var resolvedMap = {};
             for (var ark of result.arks) { if (ark.ueResolved) resolvedMap[ark.id] = true; }
             setUeResolvedArks(resolvedMap);
-            setScanResult({ ...result, arks: [...result.arks] });
+            var enrichedArks = [...result.arks];
+            setScanResult({ ...result, arks: enrichedArks });
+            // Re-persist with the UE-enriched data so the cache includes connections.
+            var enrichedResult = { ...result, arks: enrichedArks };
+            saveScanCache(enrichedResult, videoMap, resolvedMap, config.contentRoot);
+            var _rawUE = localStorage.getItem(SCAN_CACHE_KEY) || '';
+            setCacheSavedAt(new Date().toISOString());
+            setCacheSize(Math.round(_rawUE.length / 1024));
           } else {
             var hint = parseError
               ? 'Parse error: ' + parseError
@@ -745,6 +823,22 @@ export default function AnimationViewerView() {
       setScanError(String(err.message || err));
     } finally {
       setScanning(false); setScanProgress('');
+    }
+  }
+
+  // Persist the current scan state to localStorage.
+  // Called automatically after every successful scan (including UE enrichment).
+  function persistScanCache(overrideScanResult, overrideVideoMap, overrideUeResolvedArks) {
+    var sr = overrideScanResult || scanResult;
+    var vm = overrideVideoMap   || videoMap;
+    var ur = overrideUeResolvedArks || ueResolvedArks;
+    if (!sr) return;
+    var ok = saveScanCache(sr, vm, ur, config.contentRoot);
+    if (ok) {
+      var raw = localStorage.getItem(SCAN_CACHE_KEY) || '';
+      var kb = Math.round(raw.length / 1024);
+      setCacheSavedAt(new Date().toISOString());
+      setCacheSize(kb);
     }
   }
 
@@ -1170,8 +1264,26 @@ export default function AnimationViewerView() {
             {showDebug ? '▾ Debug' : '▸ Debug'} ({debugLog.length})
           </button>
         )}
+        {/* Cache age indicator */}
+        {cacheSavedAt && !scanning && (
+          <span style={{ fontSize: 11, color: '#475569', whiteSpace: 'nowrap' }}
+            title={'Cache: ' + cacheSize + ' KB · Saved ' + new Date(cacheSavedAt).toLocaleString()}>
+            cached {timeAgo(cacheSavedAt)}
+          </span>
+        )}
+        {cacheSavedAt && !scanning && (
+          <button onClick={function() {
+            clearScanCache();
+            setCacheSavedAt(null);
+            setCacheSize(0);
+            setScanResult(null);
+            setVideoMap({});
+            setUeResolvedArks({});
+          }} title="Clear cached scan data and reset the catalog"
+            style={{ ...S.btn('ghost'), fontSize: 11, padding: '3px 8px', opacity: 0.7 }}>✕ Cache</button>
+        )}
         <button onClick={handleScan} disabled={scanning} style={S.btn('violet')}>
-          {scanning ? (scanProgress || 'Scanning…') : '⟳ Scan Content'}
+          {scanning ? (scanProgress || 'Scanning…') : (cacheSavedAt ? '⟳ Rescan' : '⟳ Scan Content')}
         </button>
       </div>
 
