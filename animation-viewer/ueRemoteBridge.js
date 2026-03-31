@@ -717,7 +717,7 @@ class UERemoteBridge {
 
     let text = '';
     if (api.tauriInvoke) {
-      text = await api.tauriInvoke('read_text_file', { path: outPath });
+      text = await api.tauriInvoke('marketplace_read_text_file', { path: outPath });
     } else if (api.readLocalFileBase64) {
       // Fallback: read as base64 and decode
       const b64 = await api.readLocalFileBase64(outPath);

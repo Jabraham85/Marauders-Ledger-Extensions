@@ -700,7 +700,7 @@ export default function AnimationViewerView() {
             // Rust command exposed to extensions via window.appAPI.tauriInvoke.
             var text = '';
             if (window.appAPI.tauriInvoke) {
-              text = await window.appAPI.tauriInvoke('read_text_file', { path: outPath });
+              text = await window.appAPI.tauriInvoke('marketplace_read_text_file', { path: outPath });
             } else if (window.appAPI.readLocalFileBase64) {
               var b64 = await window.appAPI.readLocalFileBase64(outPath);
               if (b64) text = atob(b64);
@@ -822,7 +822,7 @@ export default function AnimationViewerView() {
       var t1 = 'READ ERROR: no read API';
       try {
         if (window.appAPI.tauriInvoke) {
-          t1 = await window.appAPI.tauriInvoke('read_text_file', { path: outPath });
+          t1 = await window.appAPI.tauriInvoke('marketplace_read_text_file', { path: outPath });
         } else if (window.appAPI.readLocalFileBase64) {
           var _b64 = await window.appAPI.readLocalFileBase64(outPath);
           t1 = _b64 ? atob(_b64) : 'EMPTY BASE64';
