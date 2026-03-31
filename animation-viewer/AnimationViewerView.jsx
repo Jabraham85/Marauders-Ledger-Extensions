@@ -7,11 +7,51 @@ import { UERemoteBridge } from './ueRemoteBridge.js';
 import { UEExportManager } from './ueExportManager.js';
 
 // ---------------------------------------------------------------------------
-// Config
+// Config — with sensible defaults baked in
 // ---------------------------------------------------------------------------
 var CONFIG_KEY = 'animation-viewer/v1/config';
-function loadConfig() { try { return JSON.parse(localStorage.getItem(CONFIG_KEY) || 'null') || {}; } catch { return {}; } }
+
+var CONFIG_DEFAULTS = {
+  rcHost: 'localhost',
+  rcHttpPort: 30010,
+  rcWsPort: 30020,
+  autoConnect: false,
+  autoFetchParentage: false,
+  exportResolution: '1920x1080',
+  filenamePattern: '{AnimName}',
+  // Female default: Poppy Sweeting (F_MED_NRW)
+  skeletonPathFemale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_f_med_nrw_rig',
+  // Male default: generic male student (M_MED_NRW) — same build as Garreth Weasley
+  skeletonPathMale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_m_med_nrw_rig',
+};
+
+function loadConfig() {
+  try {
+    var stored = JSON.parse(localStorage.getItem(CONFIG_KEY) || 'null') || {};
+    // Merge defaults so new fields appear on first load without wiping saved values
+    return Object.assign({}, CONFIG_DEFAULTS, stored);
+  } catch { return { ...CONFIG_DEFAULTS }; }
+}
 function saveConfig(cfg) { try { localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg)); } catch {} }
+
+/**
+ * Pick the right preview skeleton path based on an animation or ARK record.
+ * Checks the animation raw name and ARK parsed gender tag.
+ * Falls back to male if ambiguous (most station anims are gender-neutral or male-base).
+ */
+function resolveSkeletonPath(cfg, ark, anm) {
+  var raw = (anm?.raw || '').toLowerCase();
+  var arkName = (ark?.name || '').toLowerCase();
+  var parsedGender = ark?.parsed?.gender || ark?.gender || '';
+
+  var isFemale = parsedGender === 'F'
+    || /human_f_|_f_med|_female_|\bf\b/.test(raw)
+    || /human_f_|_f_med|_female_/.test(arkName);
+
+  return isFemale
+    ? (cfg.skeletonPathFemale || CONFIG_DEFAULTS.skeletonPathFemale)
+    : (cfg.skeletonPathMale   || CONFIG_DEFAULTS.skeletonPathMale);
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -327,7 +367,7 @@ var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, on
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
-var SettingsPanel = memo(function SettingsPanel({ config, onChange }) {
+var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) {
   var [local, setLocal] = useState(function() { return { ...config }; });
 
   function update(key, val) { var n = { ...local, [key]: val }; setLocal(n); onChange(n); }
@@ -387,7 +427,43 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange }) {
           <option value="3840x2160">4K</option>
         </select>
       </div>
-      {row('Preview Skeleton Path', 'skeletonPath', 'text', '/Game/Characters/SK_Human_M', 'UE asset path to the skeleton for preview renders')}
+
+      <div style={{ padding: 12, borderRadius: 6, background: '#1a2035', border: '1px solid #334155', marginBottom: 16 }}>
+        <div style={{ fontSize: 12, fontWeight: 700, color: '#94a3b8', marginBottom: 10 }}>PREVIEW SKELETONS</div>
+        <div style={{ marginBottom: 4, fontSize: 11, color: '#475569' }}>
+          Automatically selected based on the animation's gender tag (_Human_F_, _Human_M_, etc.)
+        </div>
+
+        {/* Female */}
+        <div style={{ marginBottom: 12 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#f9a8d4', marginBottom: 4 }}>
+            <span style={{ background: '#f9a8d422', border: '1px solid #f9a8d444', borderRadius: 4, padding: '1px 7px', fontSize: 10, fontWeight: 700 }}>♀ FEMALE</span>
+            Poppy Sweeting (F_MED_NRW)
+          </label>
+          <input type="text" value={local.skeletonPathFemale || ''}
+            onChange={function(e) { update('skeletonPathFemale', e.target.value); }}
+            style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 12, boxSizing: 'border-box', fontFamily: 'monospace' }} />
+        </div>
+
+        {/* Male */}
+        <div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#93c5fd', marginBottom: 4 }}>
+            <span style={{ background: '#93c5fd22', border: '1px solid #93c5fd44', borderRadius: 4, padding: '1px 7px', fontSize: 10, fontWeight: 700 }}>♂ MALE</span>
+            Generic Male Student (M_MED_NRW)
+          </label>
+          <input type="text" value={local.skeletonPathMale || ''}
+            onChange={function(e) { update('skeletonPathMale', e.target.value); }}
+            style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 12, boxSizing: 'border-box', fontFamily: 'monospace' }} />
+        </div>
+
+        <button onClick={function() {
+          update('skeletonPathFemale', (defaults || CONFIG_DEFAULTS).skeletonPathFemale);
+          update('skeletonPathMale',   (defaults || CONFIG_DEFAULTS).skeletonPathMale);
+        }} style={{ marginTop: 10, padding: '4px 10px', fontSize: 11, borderRadius: 4, border: '1px solid #334155', background: 'none', color: '#64748b', cursor: 'pointer' }}>
+          Reset to defaults
+        </button>
+      </div>
+
       {row('Filename Pattern', 'filenamePattern', 'text', '{AnimName}', 'Tokens: {AnimName} {SitType} {SlotConfig} {Gender}')}
 
       <div style={{ padding: 12, borderRadius: 6, background: '#1e293b', border: '1px solid #334155', fontSize: 12, color: '#94a3b8', marginTop: 16 }}>
@@ -627,15 +703,14 @@ export default function AnimationViewerView() {
 
   async function handlePlayInUE(anm, ark) {
     var bridge = bridgeRef.current; if (!bridge || !bridge.isConnected) return;
-    // Find the UE path for this specific animation
     var animPath = anm.filePath || null;
-    // Try to match in ueAssets by raw name
     if (!animPath) {
       var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
       if (found) animPath = found.path;
     }
     if (!animPath) { alert('UE asset path not found for ' + anm.raw + '. Connect UE and re-scan to populate paths.'); return; }
-    await bridge.playAnimationInUE(animPath, config.skeletonPath || '');
+    var skelPath = resolveSkeletonPath(config, ark, anm);
+    await bridge.playAnimationInUE(animPath, skelPath);
   }
 
   // -------------------------------------------------------------------------
@@ -678,13 +753,14 @@ export default function AnimationViewerView() {
   // -------------------------------------------------------------------------
   // Export
   // -------------------------------------------------------------------------
-  function buildExportSettings() {
+  function buildExportSettings(ark, anm) {
     var res = (config.exportResolution || '1920x1080').split('x');
     return {
       outputFolder: config.videoExportsPath || '',
       width: parseInt(res[0], 10) || 1920,
       height: parseInt(res[1], 10) || 1080,
-      skeletonPath: config.skeletonPath || '',
+      // Auto-pick male or female skeleton based on the animation being exported
+      skeletonPath: resolveSkeletonPath(config, ark, anm),
       filenamePattern: config.filenamePattern || '{AnimName}',
       bgColor: '#000000',
       camera: 'auto',
@@ -696,20 +772,24 @@ export default function AnimationViewerView() {
     var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
     var enriched = { ...ark, id: ark.name + '__' + anm.raw, name: anm.raw };
     if (found) enriched.uePath = found.path;
-    mgr.enqueue([enriched], buildExportSettings());
+    mgr.enqueue([enriched], buildExportSettings(ark, anm));
     mgr.startQueue();
     setTab('export');
   }
 
   function handleExportAllRootAnims(ark) {
     var mgr = exportMgrRef.current; if (!mgr) return;
+    // Each anm gets its own export settings so skeleton is resolved per-animation
     var jobs = ark.nonParentedAnims.map(function(anm) {
       var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
       var e = { ...ark, id: ark.name + '__' + anm.raw, name: anm.raw };
       if (found) e.uePath = found.path;
+      e._exportSettings = buildExportSettings(ark, anm);
       return e;
     });
-    mgr.enqueue(jobs, buildExportSettings());
+    // Use per-job settings if available, otherwise group-level
+    var groupSettings = buildExportSettings(ark, null);
+    mgr.enqueue(jobs, groupSettings);
     mgr.startQueue();
     setTab('export');
   }
@@ -879,7 +959,7 @@ export default function AnimationViewerView() {
       {/* Settings tab */}
       {tab === 'settings' && (
         <div style={{ flex: 1, overflowY: 'auto' }}>
-          <SettingsPanel config={config} onChange={updateConfig} />
+          <SettingsPanel config={config} onChange={updateConfig} defaults={CONFIG_DEFAULTS} />
         </div>
       )}
 
@@ -1053,6 +1133,20 @@ export default function AnimationViewerView() {
                     : <Pill label={selectedAnm.anm.parentedHeuristic ? 'Likely parented [est]' : 'Likely root [est]'} color={selectedAnm.anm.parentedHeuristic ? '#64748b' : '#facc15'} title="Heuristic estimate — connect UE for exact data" />
                   }
                   {videoMap[selectedAnm.anm.raw] && <Pill label="Video matched" color="#4ade80" />}
+                </div>
+
+                {/* Skeleton that will be used */}
+                <div style={{ fontSize: 10, color: '#475569', marginBottom: 10, fontFamily: 'monospace', background: '#0f172a', padding: '4px 8px', borderRadius: 4 }}>
+                  {(function() {
+                    var skel = resolveSkeletonPath(config, selectedAnm.ark, selectedAnm.anm);
+                    var isFemale = skel === (config.skeletonPathFemale || CONFIG_DEFAULTS.skeletonPathFemale);
+                    return (
+                      <span>
+                        <span style={{ color: isFemale ? '#f9a8d4' : '#93c5fd', marginRight: 6 }}>{isFemale ? '♀' : '♂'}</span>
+                        {skel}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
