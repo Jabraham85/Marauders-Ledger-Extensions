@@ -286,6 +286,63 @@ for asset_data in all_assets:
 _result = json.dumps(result)
 `.trim(),
 
+  /**
+   * Probe every plausible connection property name on the first ARK_Station_ asset
+   * found at arkFilesPath and return what types / lengths are found.
+   * Use this when getArksByCategory returns 0 connections to discover the real name.
+   */
+  inspectArkProperties: (arkFilesPath) => `
+import unreal, json
+JUNK = ('Category', 'Schema', 'TEMPLATE', '_TEMP', 'Preview', 'Test')
+ar = unreal.AssetRegistryHelpers.get_asset_registry()
+assets = ar.get_assets_by_path('${arkFilesPath}', True)
+ark_data = next((a for a in assets if str(a.asset_name).startswith('ARK_Station_') and not any(j in str(a.asset_name) for j in JUNK)), None)
+result = {}
+if not ark_data:
+    result = {'error': 'No ARK_Station_ assets found in ${arkFilesPath}'}
+else:
+    name = str(ark_data.asset_name)
+    ark = unreal.load_asset(str(ark_data.package_name) + '.' + name)
+    if not ark:
+        result = {'error': 'load_asset returned None for ' + name}
+    else:
+        result['ark_name'] = name
+        result['ark_class'] = str(type(ark).__name__)
+        PROP_NAMES = [
+            'connections','Connections','anim_connections','animation_connections',
+            'entries','Entries','animConnections','AnimConnections',
+            'slots','Slots','slot_configs','SlotConfigs',
+            'ark_connections','ArkConnections','station_connections','StationConnections',
+            'animation_slots','AnimationSlots','AnimSlots',
+            'anims','Anims','animations','Animations','anim_list','AnimList',
+            'interaction_connections','InteractionConnections',
+            'data','config','category','Category','schema','Schema',
+            'anim_data','AnimData','slot_data','SlotData',
+            'ark_data','ArkData','station_data','StationData',
+            'anim_entries','AnimEntries',
+        ]
+        props = {}
+        for pname in PROP_NAMES:
+            try:
+                v = ark.get_editor_property(pname)
+                if v is None:
+                    continue
+                t = type(v).__name__
+                try:
+                    items = list(v)
+                    l = len(items)
+                    first_type = str(type(items[0]).__name__) if items else ''
+                    props[pname] = {'type': t, 'len': l, 'item_type': first_type, 'preview': str(v)[:200]}
+                except:
+                    props[pname] = {'type': t, 'len': -1, 'preview': str(v)[:200]}
+            except Exception as ex:
+                err = str(ex)
+                if 'not find' not in err.lower() and 'not found' not in err.lower() and 'no property' not in err.lower():
+                    props[pname] = {'err': err[:80]}
+        result['props'] = props
+_result = json.dumps(result)
+`.trim(),
+
   /** Stop playback by destroying preview actor */
   destroyPreviewActor: (label) => `
 import unreal

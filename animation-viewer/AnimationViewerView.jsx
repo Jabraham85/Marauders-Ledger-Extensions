@@ -271,7 +271,7 @@ var AnimEntryRow = memo(function AnimEntryRow({
 });
 
 // ---------------------------------------------------------------------------
-// ARK group header row (collapsible)
+// ARK group header row (collapsible) — 2-row layout
 // ---------------------------------------------------------------------------
 var ArkGroupRow = memo(function ArkGroupRow({
   ark, expanded, onToggle, nonParentedCount, parentedCount, hasAnyVideo, ueConnected, ueResolved,
@@ -282,72 +282,68 @@ var ArkGroupRow = memo(function ArkGroupRow({
   return (
     <div
       style={{
-        display: 'flex', alignItems: 'center', gap: 6, padding: '7px 10px',
+        padding: '7px 10px 6px',
         background: expanded ? '#1e293b' : '#18212f',
         borderBottom: '1px solid #0f172a',
         cursor: 'pointer',
-        borderLeft: expanded ? '3px solid ' + sitColor : '3px solid transparent',
+        borderLeft: expanded ? '4px solid ' + sitColor : '4px solid transparent',
         position: 'sticky', top: 0, zIndex: 2,
       }}
       onClick={function() { onToggle(ark.id); }}
     >
-      {/* Expand chevron */}
-      <span style={{ color: '#475569', fontSize: 11, width: 12, flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
+      {/* ── Row 1: type pills · count · UE badge · action buttons ── */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginBottom: 4 }}>
+        <span style={{ color: '#475569', fontSize: 11, width: 12, flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
+        <Pill label={ark.stationType || ark.sitType || '?'} color={sitColor} />
+        {ark.category && ark.category !== 'sit' && <Pill label={ark.category} color={CATEGORY_COLORS[ark.category] || '#64748b'} />}
+        {ark.slotConfig && <Pill label={ark.slotConfig} color="#64748b" />}
 
-      {/* Station type + slot */}
-      <Pill label={ark.stationType || ark.sitType || '?'} color={sitColor} />
-      {ark.category && ark.category !== 'sit' && <Pill label={ark.category} color={CATEGORY_COLORS[ark.category] || '#64748b'} />}
-      <Pill label={ark.slotConfig || '?'} color="#64748b" />
+        <div style={{ flex: 1 }} />
 
-      {/* Behavior name */}
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: 12, fontWeight: 700, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {ark.behaviorName || ark.name}
-        </div>
-        <div style={{ fontSize: 10, color: '#475569' }}>
-          {ark.propType}
-          {ark.characterTag ? ' · ' + ark.characterTag : ''}
-          {ark.isStaging ? ' · Staging' : ''}
+        {/* Connection / root count */}
+        {ark.ueResolved
+          ? <span title={nonParentedCount + ' connections from UE (Entry + Idles + Exit)'}
+              style={{ fontSize: 10, color: '#a78bfa', fontWeight: 700, background: '#1e1044', padding: '1px 6px', borderRadius: 4, flexShrink: 0 }}>
+              {nonParentedCount} conn
+            </span>
+          : <span title={nonParentedCount + ' non-parented (root) animations'}
+              style={{ fontSize: 10, color: '#4ade80', fontWeight: 700, background: '#0f2a1a', padding: '1px 6px', borderRadius: 4, flexShrink: 0 }}>
+              {nonParentedCount} root
+            </span>
+        }
+        {ark.ueResolved && (
+          <span title="Connections loaded from UE" style={{ fontSize: 9, color: '#a78bfa', border: '1px solid #7c3aed55', padding: '1px 5px', borderRadius: 3, flexShrink: 0 }}>UE✓</span>
+        )}
+
+        {/* Actions */}
+        <div style={{ display: 'flex', gap: 3, flexShrink: 0 }} onClick={function(e) { e.stopPropagation(); }}>
+          <button onClick={onAddAllToSeq}
+            title={nonParentedCount > 0 ? 'Add all to sequence' : 'No animations to add — check UE Debug'}
+            style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5',
+              background: nonParentedCount > 0 ? '#1e1b4b' : '#1e293b',
+              color: nonParentedCount > 0 ? '#a5b4fc' : '#334155', cursor: 'pointer' }}>+Seq</button>
+          {ueConnected && !ueResolved && (
+            <button onClick={onRefreshParentage} title="Fetch parentage from UE"
+              style={{ padding: '2px 5px', fontSize: 9, borderRadius: 3, border: '1px solid #0e7490', background: '#0c2233', color: '#38bdf8', cursor: 'pointer' }}>⟳</button>
+          )}
+          <button onClick={onExportAll} disabled={!ueConnected}
+            title={ueConnected ? (nonParentedCount > 0 ? 'Export all to MP4' : 'No animations loaded') : 'Requires UE connection'}
+            style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5',
+              background: ueConnected ? '#1e1b4b' : '#1e293b', color: ueConnected ? '#a5b4fc' : '#475569',
+              cursor: ueConnected ? 'pointer' : 'not-allowed' }}>MP4</button>
         </div>
       </div>
 
-      {/* Counts */}
-      {ark.ueResolved
-        ? <span title={nonParentedCount + ' connections from UE (Entry + Idles + Exit)'} style={{ fontSize: 10, color: '#a78bfa', fontWeight: 700, background: '#1e1044', padding: '1px 6px', borderRadius: 4 }}>
-            {nonParentedCount} conn
-          </span>
-        : <span title={nonParentedCount + ' non-parented (standalone) animations'} style={{ fontSize: 10, color: '#4ade80', fontWeight: 700, background: '#0f2a1a', padding: '1px 6px', borderRadius: 4 }}>
-            {nonParentedCount} root
-          </span>
-      }
-      {!ark.ueResolved && parentedCount > 0 && (
-        <span title={parentedCount + ' parented (child) animations'} style={{ fontSize: 10, color: '#64748b', background: '#0f172a', padding: '1px 6px', borderRadius: 4 }}>
-          {parentedCount} child
-        </span>
-      )}
-
-      {/* UE resolved badge */}
-      {ark.ueResolved && <span title="Connections loaded from UE" style={{ fontSize: 9, color: '#a78bfa', border: '1px solid #7c3aed55', padding: '1px 5px', borderRadius: 3 }}>UE ✓</span>}
-
-      {/* Score */}
-      <ScoreBadge score={ark.score} />
-
-      {/* Video indicator */}
-      {hasAnyVideo && <span title="Has matched video" style={{ color: '#4ade80', fontSize: 11 }}>▶</span>}
-
-      {/* Group actions */}
-      <div style={{ display: 'flex', gap: 3 }} onClick={function(e) { e.stopPropagation(); }}>
-        <button onClick={onAddAllToSeq} title="Add all connections/root anims to sequence"
-          style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5', background: '#1e1b4b', color: '#a5b4fc', cursor: 'pointer' }}>+All Seq</button>
-        {ueConnected && !ueResolved && (
-          <button onClick={onRefreshParentage} title="Fetch real parentage data from UE"
-            style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #0e7490', background: '#0c2233', color: '#38bdf8', cursor: 'pointer' }}>⟳ UE</button>
-        )}
-        <button onClick={onExportAll} disabled={!ueConnected}
-          title={ueConnected ? 'Export all connections to MP4' : 'Requires UE connection'}
-          style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5',
-            background: ueConnected ? '#1e1b4b' : '#1e293b', color: ueConnected ? '#a5b4fc' : '#475569',
-            cursor: ueConnected ? 'pointer' : 'not-allowed' }}>Export All</button>
+      {/* ── Row 2: behavior name · prop · character · score · video ── */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, paddingLeft: 17 }}>
+        <div style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: 700, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {ark.behaviorName || ark.name}
+        </div>
+        {ark.propType && <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>{ark.propType}</span>}
+        {ark.characterTag && <span style={{ fontSize: 10, color: '#64748b', flexShrink: 0 }}>{ark.characterTag}</span>}
+        {ark.isStaging && <span style={{ fontSize: 9, color: '#475569', flexShrink: 0 }}>Staging</span>}
+        {hasAnyVideo && <span title="Has matched video export" style={{ color: '#4ade80', fontSize: 10, flexShrink: 0 }}>▶</span>}
+        <ScoreBadge score={ark.score} />
       </div>
     </div>
   );
@@ -600,6 +596,15 @@ export default function AnimationViewerView() {
   var [exportQueue, setExportQueue] = useState([]);
   var [exportRunning, setExportRunning] = useState(false);
 
+  // Toast notification
+  var [toast, setToast] = useState(null);
+  var toastTimerRef = useRef(null);
+  function showToast(msg, type) {
+    clearTimeout(toastTimerRef.current);
+    setToast({ msg, type: type || 'info' });
+    toastTimerRef.current = setTimeout(function() { setToast(null); }, 3500);
+  }
+
   // -------------------------------------------------------------------------
   // Init bridge + export manager
   // -------------------------------------------------------------------------
@@ -803,7 +808,7 @@ export default function AnimationViewerView() {
   }
 
   // -------------------------------------------------------------------------
-  // UE debug — run a series of escalating tests and show raw responses
+  // UE debug — run a series of escalating tests, ALL writing to file + reading back
   // -------------------------------------------------------------------------
   async function handleUeDebug() {
     var bridge = bridgeRef.current;
@@ -813,84 +818,69 @@ export default function AnimationViewerView() {
     var outPath = UERemoteBridge.tempFilePath(config.contentRoot || 'C:\\Temp');
     bridge.setContentRoot(config.contentRoot || '');
 
-    // Test 1: simplest possible Python — write "PONG" to file, read it back
-    try {
-      var r1 = await bridge.executePython(
-        'import json\n_result = json.dumps("PONG")\n' +
-        'with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f: _f.write(_result)'
-      );
-      var t1 = 'READ ERROR: no read API';
+    // Helper: wrap script to write _result to file, execute, then read it back.
+    // This is the ONLY reliable way to get data out of UE Python via Remote Control.
+    async function runDebugScript(label, script) {
+      var safeOut = outPath.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      var wrapped = script +
+        '\ntry:\n    import json as _json\n    with open(\'' + safeOut + '\', \'w\', encoding=\'utf-8\') as _f:\n' +
+        '        _f.write(_result if isinstance(_result, str) else _json.dumps(_result))\nexcept Exception as _we: pass';
+      var resp = null;
+      var text = '';
+      var parsed = null;
+      var err = null;
       try {
-        if (window.appAPI.tauriInvoke) {
-          t1 = await window.appAPI.tauriInvoke('marketplace_read_text_file', { path: outPath });
-        } else if (window.appAPI.readLocalFileBase64) {
-          var _b64 = await window.appAPI.readLocalFileBase64(outPath);
-          t1 = _b64 ? atob(_b64) : 'EMPTY BASE64';
-        }
-      } catch (_re) { t1 = 'READ ERROR: ' + _re; }
-      addDebugEntry('ping test — file contents (expect \\"PONG\\")', r1, t1, null);
-    } catch (e) {
-      addDebugEntry('ping test', null, null, String(e.message || e));
+        resp = await bridge.executePython(wrapped);
+        try {
+          if (window.appAPI.tauriInvoke) {
+            text = await window.appAPI.tauriInvoke('marketplace_read_text_file', { path: outPath });
+          } else if (window.appAPI.readLocalFileBase64) {
+            var _b = await window.appAPI.readLocalFileBase64(outPath);
+            if (_b) text = atob(_b);
+          }
+          if (text && text.trim()) parsed = JSON.parse(text.trim());
+        } catch (re) { err = 'Read/parse error: ' + re; }
+      } catch (e) { err = String(e.message || e); }
+      addDebugEntry(label, resp, parsed || text || null, err);
     }
 
-    // Test 2: list the first 5 ARK_Station_ assets without any filtering
-    try {
-      var listScript = [
-        'import unreal, json',
-        'ar = unreal.AssetRegistryHelpers.get_asset_registry()',
-        "assets = ar.get_assets_by_path('/Game/Gameplay/Stations/ARK_Files', True)",
-        "found = [str(a.asset_name) for a in assets if str(a.asset_name).startswith('ARK_Station_')][:5]",
-        '_result = json.dumps({"count": len(found), "sample": found})',
-      ].join('\n');
-      var r2 = await bridge.executePython(listScript);
-      addDebugEntry('list ARK_Station_ (first 5)', r2, null, null);
-    } catch (e) {
-      addDebugEntry('list ARK_Station_ (first 5)', null, null, String(e.message || e));
-    }
+    // Test 1: Ping — write "PONG" to file and read back (verifies entire pipeline)
+    await runDebugScript(
+      'ping — file roundtrip (expect "PONG")',
+      'import json\n_result = json.dumps("PONG")'
+    );
 
-    // Test 3: try loading the category asset and check if it resolves
-    try {
-      var catPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
-      var catScript = [
-        'import unreal, json',
-        "cat = unreal.load_asset('" + catPath + "')",
-        '_result = json.dumps({"found": cat is not None, "type": str(type(cat).__name__) if cat else None})',
-      ].join('\n');
-      var r3 = await bridge.executePython(catScript);
-      addDebugEntry('load category asset', r3, null, null);
-    } catch (e) {
-      addDebugEntry('load category asset', null, null, String(e.message || e));
-    }
-
-    // Test 4: load one ARK and probe every likely property name for connections
-    try {
-      var arkPath = config.arkFilesUEPath || CONFIG_DEFAULTS.arkFilesUEPath;
-      var propScript = [
+    // Test 2: Count ARK_Station_ assets at the configured path
+    var arkPath = config.arkFilesUEPath || CONFIG_DEFAULTS.arkFilesUEPath;
+    await runDebugScript(
+      'count ARK_Station_ assets at ' + arkPath,
+      [
         'import unreal, json',
         'ar = unreal.AssetRegistryHelpers.get_asset_registry()',
         "assets = ar.get_assets_by_path('" + arkPath + "', True)",
-        "ark_data = next((a for a in assets if str(a.asset_name).startswith('ARK_Station_') and 'Category' not in str(a.asset_name) and 'Schema' not in str(a.asset_name) and 'TEMPLATE' not in str(a.asset_name)), None)",
-        'if ark_data:',
-        '    ark = unreal.load_asset(str(ark_data.package_name) + "." + str(ark_data.asset_name))',
-        '    if ark:',
-        '        props = {}',
-        '        for pname in ["connections","Connections","anim_connections","animConnections","entries","Entries","category","Category","schema","Schema","slot_configs","SlotConfigs"]:',
-        '            try:',
-        '                v = ark.get_editor_property(pname)',
-        '                props[pname] = str(type(v).__name__) + " len=" + str(len(list(v)) if hasattr(v,"__iter__") and not isinstance(v,str) else -1)',
-        '            except Exception as ex:',
-        '                props[pname] = "ERR:" + str(ex)[:80]',
-        '        _result = json.dumps({"ark": str(ark_data.asset_name), "props": props})',
-        '    else:',
-        '        _result = json.dumps({"error": "load_asset returned None"})',
-        'else:',
-        '    _result = json.dumps({"error": "no ARK_Station_ assets found at path: ' + arkPath + '"})',
-      ].join('\n');
-      var r4 = await bridge.executePython(propScript);
-      addDebugEntry('inspect ARK properties', r4, null, null);
-    } catch (e) {
-      addDebugEntry('inspect ARK properties', null, null, String(e.message || e));
-    }
+        "found = [str(a.asset_name) for a in assets if str(a.asset_name).startswith('ARK_Station_')]",
+        '_result = json.dumps({"total": len(found), "sample": found[:8]})',
+      ].join('\n')
+    );
+
+    // Test 3: Load the ARK category asset and check it resolves
+    var catPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
+    await runDebugScript(
+      'load category asset: ' + catPath.split('/').pop(),
+      [
+        'import unreal, json',
+        "cat = unreal.load_asset('" + catPath + "')",
+        '_result = json.dumps({"found": cat is not None, "class": str(type(cat).__name__) if cat else None})',
+      ].join('\n')
+    );
+
+    // Test 4: COMPREHENSIVE ARK property inspection — probes 30+ property names
+    // to find the correct connection property name for this project's Data Asset class.
+    var { PY } = await import('./ueRemoteBridge.js');
+    await runDebugScript(
+      'ARK property inspection (find connections field)',
+      PY.inspectArkProperties(arkPath)
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -951,7 +941,12 @@ export default function AnimationViewerView() {
   }
 
   function handleAddAllToSequence(ark) {
-    var toAdd = ark.nonParentedAnims.map(function(anm) {
+    var anims = ark.nonParentedAnims || [];
+    if (anims.length === 0) {
+      showToast('No animations loaded for ' + (ark.behaviorName || ark.name) + '. Run UE Debug → "ARK property inspection" to find the connection field.', 'warn');
+      return;
+    }
+    var toAdd = anims.map(function(anm) {
       return {
         clipId: Date.now() + Math.random(),
         animRaw: anm.raw,
@@ -965,6 +960,7 @@ export default function AnimationViewerView() {
       };
     });
     setSequence(function(prev) { return [...prev, ...toAdd]; });
+    showToast('Added ' + toAdd.length + ' animation' + (toAdd.length !== 1 ? 's' : '') + ' to sequence.', 'ok');
     setTab('sequence');
   }
 
@@ -997,6 +993,10 @@ export default function AnimationViewerView() {
 
   function handleExportAllRootAnims(ark) {
     var mgr = exportMgrRef.current; if (!mgr) return;
+    if ((ark.nonParentedAnims || []).length === 0) {
+      showToast('No animations loaded for ' + (ark.behaviorName || ark.name) + '. Click 🔍 UE Debug → "ARK property inspection" to identify the connection field name.', 'warn');
+      return;
+    }
     // Each anm gets its own export settings so skeleton is resolved per-animation
     var jobs = ark.nonParentedAnims.map(function(anm) {
       var found = ueAssets.find(function(a) { return a.name === anm.raw || a.path?.includes(anm.raw); });
@@ -1133,7 +1133,7 @@ export default function AnimationViewerView() {
     tabBar: { display: 'flex', borderBottom: '1px solid #334155', background: '#1e293b', flexShrink: 0 },
     tab: function(active) { return { padding: '8px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', color: active ? '#60a5fa' : '#64748b', background: 'none', border: 'none', borderBottom: active ? '2px solid #3b82f6' : '2px solid transparent' }; },
     body: { display: 'flex', flex: 1, overflow: 'hidden' },
-    sidebar: { width: 380, borderRight: '1px solid #1e293b', display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+    sidebar: { width: 420, borderRight: '1px solid #1e293b', display: 'flex', flexDirection: 'column', overflow: 'hidden' },
     main: { flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 16, gap: 12 },
     statusBar: { padding: '4px 12px', background: '#1e293b', borderTop: '1px solid #334155', fontSize: 11, color: '#64748b', display: 'flex', alignItems: 'center', gap: 12, flexShrink: 0 },
     btn: function(v) { var m = { primary: { padding: '5px 14px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }, ghost: { padding: '5px 12px', borderRadius: 6, border: '1px solid #334155', background: 'none', color: '#94a3b8', fontSize: 12, cursor: 'pointer' }, danger: { padding: '5px 12px', borderRadius: 6, border: '1px solid #ef4444', background: 'none', color: '#f87171', fontSize: 12, cursor: 'pointer' }, violet: { padding: '5px 14px', borderRadius: 6, border: 'none', background: '#7c3aed', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' } }; return m[v] || m.ghost; },
@@ -1188,6 +1188,18 @@ export default function AnimationViewerView() {
           ⚠ {scanError}
           <button onClick={function() { setScanError(null); }} style={{ background: 'none', border: 'none', color: '#f87171', cursor: 'pointer', marginLeft: 'auto' }}>×</button>
         </div>
+      )}
+
+      {/* Toast notification */}
+      {toast && (
+        <div style={{
+          position: 'fixed', bottom: 36, left: '50%', transform: 'translateX(-50%)',
+          zIndex: 9999, padding: '9px 18px', borderRadius: 8, fontSize: 12, fontWeight: 600,
+          maxWidth: 520, textAlign: 'center', boxShadow: '0 4px 20px #00000066',
+          background: toast.type === 'ok' ? '#064e3b' : toast.type === 'warn' ? '#451a03' : '#1e293b',
+          color: toast.type === 'ok' ? '#4ade80' : toast.type === 'warn' ? '#fb923c' : '#94a3b8',
+          border: '1px solid ' + (toast.type === 'ok' ? '#4ade8044' : toast.type === 'warn' ? '#fb923c44' : '#334155'),
+        }}>{toast.msg}</div>
       )}
 
       {/* Debug panel — shows raw UE responses for troubleshooting */}
@@ -1250,9 +1262,27 @@ export default function AnimationViewerView() {
                   </div>
                 )}
 
-                {entry.parsed && (
-                  <div style={{ fontSize: 10, color: '#4ade80', fontFamily: 'monospace', marginTop: 2 }}>
-                    Parsed: {Array.isArray(entry.parsed) ? entry.parsed.length + ' items' : JSON.stringify(entry.parsed).slice(0, 200)}
+                {entry.parsed !== null && entry.parsed !== undefined && (
+                  <div style={{ marginTop: 4, background: '#0a1120', borderRadius: 4, padding: '4px 6px' }}>
+                    {Array.isArray(entry.parsed)
+                      ? <span style={{ fontSize: 10, color: '#4ade80', fontFamily: 'monospace' }}>
+                          Parsed: {entry.parsed.length} items (first: {JSON.stringify(entry.parsed[0]).slice(0, 120)})
+                        </span>
+                      : typeof entry.parsed === 'object'
+                        ? Object.keys(entry.parsed).map(function(k) {
+                            var v = entry.parsed[k];
+                            var isObj = v && typeof v === 'object';
+                            return (
+                              <div key={k} style={{ marginBottom: 2 }}>
+                                <span style={{ fontSize: 10, color: '#60a5fa', fontFamily: 'monospace' }}>{k}: </span>
+                                <span style={{ fontSize: 10, color: isObj ? '#fde68a' : '#4ade80', fontFamily: 'monospace', wordBreak: 'break-all' }}>
+                                  {isObj ? JSON.stringify(v).slice(0, 300) : String(v).slice(0, 300)}
+                                </span>
+                              </div>
+                            );
+                          })
+                        : <span style={{ fontSize: 10, color: '#4ade80', fontFamily: 'monospace' }}>{String(entry.parsed).slice(0, 300)}</span>
+                    }
                   </div>
                 )}
               </div>
