@@ -2,7 +2,7 @@ import React, {
   useState, useEffect, useRef, useCallback, useMemo, memo,
 } from 'react';
 import { useTheme, W } from '../theme/ThemeProvider';
-import { scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData } from './animationScanner.js';
+import { scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData, stationTypeCategory } from './animationScanner.js';
 import { UERemoteBridge } from './ueRemoteBridge.js';
 import { UEExportManager } from './ueExportManager.js';
 
@@ -66,12 +66,30 @@ function getZoom() {
   return parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
 }
 
-// Type colors by sit type
-var SIT_COLORS = {
-  SitNormal: '#60a5fa', SitHigh: '#a78bfa', SitLow: '#38bdf8',
-  SitMed: '#4ade80', SitSlide: '#fb923c', SitStepOver: '#fbbf24',
-  SitLedge: '#c084fc', FS: '#2dd4bf',
+// Colors by station category
+var CATEGORY_COLORS = {
+  sit:        '#60a5fa',
+  stand:      '#4ade80',
+  prone:      '#fb923c',
+  transition: '#a78bfa',
+  other:      '#2dd4bf',
+  unknown:    '#64748b',
 };
+
+// Per-type overrides (for well-known types where distinction matters)
+var SIT_COLORS = {
+  SitNormal: '#60a5fa', SitHigh: '#818cf8', SitLow: '#38bdf8',
+  SitMed: '#67e8f9', SitSlide: '#fb923c', SitStepOver: '#fbbf24',
+  SitLedge: '#c084fc', SitStraddleL: '#a78bfa', SitStraddleR: '#9333ea',
+  Stand: '#4ade80', StandFwd: '#34d399', StandBck: '#6ee7b7',
+  StandBckStand: '#a7f3d0',
+  Prone: '#fb923c', ProneLow: '#fdba74',
+};
+
+function stationColor(ark) {
+  var t = ark.stationType || ark.sitType || '';
+  return SIT_COLORS[t] || CATEGORY_COLORS[ark.category || stationTypeCategory(t)] || '#64748b';
+}
 
 // Animation type label colors
 var ANM_TYPE_COLORS = {
@@ -244,7 +262,7 @@ var ArkGroupRow = memo(function ArkGroupRow({
   ark, expanded, onToggle, nonParentedCount, parentedCount, hasAnyVideo, ueConnected, ueResolved,
   onExportAll, onAddAllToSeq, onRefreshParentage,
 }) {
-  var sitColor = SIT_COLORS[ark.sitType] || '#94a3b8';
+  var sitColor = stationColor(ark);
 
   return (
     <div
@@ -261,8 +279,9 @@ var ArkGroupRow = memo(function ArkGroupRow({
       {/* Expand chevron */}
       <span style={{ color: '#475569', fontSize: 11, width: 12, flexShrink: 0 }}>{expanded ? '▾' : '▸'}</span>
 
-      {/* Sit type + slot */}
-      <Pill label={ark.sitType || '?'} color={sitColor} />
+      {/* Station type + slot */}
+      <Pill label={ark.stationType || ark.sitType || '?'} color={sitColor} />
+      {ark.category && ark.category !== 'sit' && <Pill label={ark.category} color={CATEGORY_COLORS[ark.category] || '#64748b'} />}
       <Pill label={ark.slotConfig || '?'} color="#64748b" />
 
       {/* Behavior name */}
@@ -505,6 +524,7 @@ export default function AnimationViewerView() {
 
   // Catalog UI
   var [searchText, setSearchText] = useState('');
+  var [filterCategory, setFilterCategory] = useState('');
   var [filterSitType, setFilterSitType] = useState('');
   var [filterSlot, setFilterSlot] = useState('');
   var [filterProp, setFilterProp] = useState('');
@@ -817,23 +837,30 @@ export default function AnimationViewerView() {
     if (!scanResult) return [];
     var q = searchText.trim().toLowerCase();
     return scanResult.arks.filter(function(a) {
-      if (filterSitType && a.sitType !== filterSitType) return false;
+      if (filterCategory && a.category !== filterCategory) return false;
+      if (filterSitType && (a.stationType || a.sitType) !== filterSitType) return false;
       if (filterSlot && a.slotConfig !== filterSlot) return false;
       if (filterProp && a.propType !== filterProp) return false;
       if (!filterStaging && a.isStaging) return false;
       if (q) {
-        var haystack = (a.name + ' ' + (a.behaviorName || '') + ' ' + (a.propType || '')).toLowerCase();
+        var haystack = (a.name + ' ' + (a.behaviorName || '') + ' ' +
+          (a.propType || '') + ' ' + (a.stationType || '') + ' ' +
+          (a.characterTag || '')).toLowerCase();
         if (!haystack.includes(q)) return false;
       }
-      // If filterNonParentedOnly, hide ARKs that have zero non-parented anims
       if (filterNonParentedOnly && (a.nonParentedAnims || []).length === 0) return false;
       return true;
     });
-  }, [scanResult, searchText, filterSitType, filterSlot, filterProp, filterStaging, filterNonParentedOnly]);
+  }, [scanResult, searchText, filterCategory, filterSitType, filterSlot, filterProp, filterStaging, filterNonParentedOnly]);
+
+  var categories = useMemo(function() {
+    if (!scanResult) return [];
+    return [...new Set(scanResult.arks.map(function(a) { return a.category; }))].filter(Boolean).sort();
+  }, [scanResult]);
 
   var sitTypes = useMemo(function() {
     if (!scanResult) return [];
-    return [...new Set(scanResult.arks.map(function(a) { return a.sitType; }))].filter(Boolean).sort();
+    return [...new Set(scanResult.arks.map(function(a) { return a.stationType || a.sitType; }))].filter(Boolean).sort();
   }, [scanResult]);
   var slotConfigs = useMemo(function() {
     if (!scanResult) return [];
@@ -974,9 +1001,14 @@ export default function AnimationViewerView() {
                 onChange={function(e) { setSearchText(e.target.value); }}
                 style={{ padding: '5px 8px', borderRadius: 5, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 12, width: '100%', boxSizing: 'border-box' }} />
               <div style={{ display: 'flex', gap: 6 }}>
+                <select value={filterCategory} onChange={function(e) { setFilterCategory(e.target.value); setFilterSitType(''); }}
+                  style={{ flex: 1, padding: '4px 6px', borderRadius: 5, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 11 }}>
+                  <option value="">All Types</option>
+                  {categories.map(function(c) { return <option key={c} value={c}>{c.charAt(0).toUpperCase() + c.slice(1)}</option>; })}
+                </select>
                 <select value={filterSitType} onChange={function(e) { setFilterSitType(e.target.value); }}
                   style={{ flex: 1, padding: '4px 6px', borderRadius: 5, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 11 }}>
-                  <option value="">All Sit Types</option>
+                  <option value="">All Subtypes</option>
                   {sitTypes.map(function(s) { return <option key={s} value={s}>{s}</option>; })}
                 </select>
                 <select value={filterSlot} onChange={function(e) { setFilterSlot(e.target.value); }}

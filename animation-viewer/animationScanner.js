@@ -16,21 +16,57 @@
 
 const PREFIXES = ['DA', 'VPAK', 'ARK', 'SR'];
 
-const SIT_TYPES = [
-  'SitNormal', 'SitHigh', 'SitLow', 'SitMed', 'SitSlide',
-  'SitStepOver', 'SitLedge', 'FS',
+// All known station types (sit, stand, prone, slide variants, compound transitions).
+// The parser does NOT reject unknown types — this list is used for display
+// colour-coding and categorisation only.
+const STATION_TYPES_SIT   = ['Sit', 'SitNormal', 'SitHigh', 'SitLow', 'SitMed',
+                              'SitSlide', 'SitStepOver', 'SitLedge', 'SitStraddleL',
+                              'SitStraddleR', 'SlideSit'];
+const STATION_TYPES_STAND = ['Stand', 'StandFwd', 'StandBck', 'StandBckStand'];
+const STATION_TYPES_PRONE = ['Prone', 'ProneLow'];
+
+// Compound transition types (e.g. SitNormalSitLow = transition between the two)
+const STATION_TYPES_COMPOUND = [
+  'SitNormalSitLow', 'SitNormalStandFwd',
+  'SitSlideSitHigh', 'SitSlideSitLow', 'SitSlideStandFwd',
 ];
 
-const TRANSITION_SUFFIXES = ['SitHigh', 'SitLow', 'StandFwd'];
+// Convenience flat list for fast lookup
+const ALL_KNOWN_STATION_TYPES = [
+  ...STATION_TYPES_SIT, ...STATION_TYPES_STAND,
+  ...STATION_TYPES_PRONE, ...STATION_TYPES_COMPOUND,
+  'Portrait', 'FS',
+];
+
+function stationTypeCategory(t) {
+  if (!t) return 'unknown';
+  if (STATION_TYPES_SIT.includes(t) || t.startsWith('Sit') || t.startsWith('Slide'))
+    return 'sit';
+  if (STATION_TYPES_STAND.includes(t) || t.startsWith('Stand'))
+    return 'stand';
+  if (STATION_TYPES_PRONE.includes(t) || t.startsWith('Prone'))
+    return 'prone';
+  if (STATION_TYPES_COMPOUND.includes(t))
+    return 'transition';
+  return 'other';
+}
 
 const SLOT_CONFIGS = ['1P', '2P', '3P', '4P', '1x1P', '2x1P', '2x2P'];
 
 const PROP_TYPES = [
   'Bench', 'ArmChair', 'Couch', 'Chair', 'Bed', 'Stairs',
-  'WindowBench', 'Desk', 'Log', 'FS',
+  'WindowBench', 'Desk', 'Log', 'Bar', 'Table', 'Fire',
+  'Broom', 'Elevator', 'MeatCart', 'Bookshelf', 'Cauldron',
+  'Loom', 'Spinning', 'Telescope', 'Piano',
+  'FS',  // Free Standing (no prop)
 ];
 
-const APPROACH_DIRS = ['F', 'FL', 'FR', 'L', 'R', 'B', 'BL', 'BR'];
+// Known character tags (non-human and special student/adult tags)
+const CHARACTER_TAGS = [
+  'STU', 'ADU', 'ER', 'GNT', 'KID',
+  'GOB', 'ELF', 'KNE', 'CEN',          // non-human species
+  'CHR',                                  // named character (followed by name token)
+];
 
 // _anm sub-animation suffix classifiers
 const ANM_TRANSITION_RE = /_TrIn_|_TrOut_/;
@@ -96,9 +132,12 @@ const SCORE = {
 /**
  * Parse an asset filename (no extension) into structured segments.
  * Returns null if it doesn't match station asset patterns.
+ *
+ * Accepts ALL station types (SitNormal, Stand, StandFwd, Prone, ProneLow,
+ * SitStraddle, Portrait, compound transitions, etc.) — not just Sit variants.
+ * Unknown types pass through and are labelled with stationTypeCategory().
  */
 function parseAssetName(name) {
-  // Strip path, take only the filename without extension
   const base = name.replace(/\\/g, '/').split('/').pop().replace(/\.[^.]+$/, '');
 
   if (!UE_ASSET_PREFIXES_RE.test(base)) return null;
@@ -108,20 +147,29 @@ function parseAssetName(name) {
 
   const result = {
     raw: base,
-    prefix: null,       // DA | VPAK | ARK | SR
-    sitType: null,       // SitNormal | SitHigh | ...
-    transition: null,    // SitHigh | SitLow | StandFwd (optional)
-    slotConfig: null,    // 1P | 2P | ...
-    propType: null,      // Bench | Chair | ...
-    characterTag: null,  // CHR_X | STU | ER | GNT | KID (optional)
-    behaviorName: null,  // Default | FriendlyConvo | ...
-    gender: null,        // M | F (from token like _M_ or Human_M_)
+    prefix:      null,  // DA | VPAK | ARK | SR
+    stationType: null,  // SitNormal | Stand | StandFwd | Prone | … (any token)
+    category:    null,  // sit | stand | prone | transition | other
+    slotConfig:  null,  // 1P | 2P | …
+    propType:    null,  // Bench | FS | Bar | Broom | …
+    characterTag: null, // STU | ADU | ER | GNT | GOB | ELF | CHR_X | …
+    behaviorName: null, // FriendlyConvo | Cleaning-Bar | …
+    gender:       null, // M | F
     isCharacterSpecific: false,
+    // Keep sitType as alias for backward compat with display code
+    get sitType() { return this.stationType; },
   };
 
   let idx = 0;
 
-  // Prefix
+  // Optional gender prefix for _anm files: Human_F_ / Human_M_ / Adult_F_ / Adult_M_
+  if ((parts[idx] === 'Human' || parts[idx] === 'Adult') &&
+      (parts[idx + 1] === 'F' || parts[idx + 1] === 'M')) {
+    result.gender = parts[idx + 1];
+    idx += 2;
+  }
+
+  // Prefix: DA | VPAK | ARK | SR
   if (PREFIXES.includes(parts[idx])) {
     result.prefix = parts[idx++];
   } else {
@@ -132,50 +180,51 @@ function parseAssetName(name) {
   if (parts[idx] !== 'Station') return null;
   idx++;
 
-  // SitType
-  const sitMatch = SIT_TYPES.find(s => parts[idx] === s);
-  if (!sitMatch) return null;
-  result.sitType = sitMatch;
-  idx++;
+  // Station type: accept any non-slot-config token.
+  // Greedy: if the next two tokens form a known compound (e.g. SitNormal + SitLow)
+  // keep both as one type string.
+  if (!parts[idx]) return null;
 
-  // Optional transition suffix
-  const transMatch = TRANSITION_SUFFIXES.find(t => parts[idx] === t);
-  if (transMatch) {
-    result.transition = transMatch;
+  let stationType = parts[idx];
+  // Try two-token compound match (e.g. 'SitNormal' + 'SitLow' → 'SitNormalSitLow')
+  if (parts[idx + 1] && !SLOT_CONFIGS.includes(parts[idx + 1]) &&
+      STATION_TYPES_COMPOUND.includes(parts[idx] + parts[idx + 1])) {
+    stationType = parts[idx] + parts[idx + 1];
+    idx += 2;
+  } else {
     idx++;
   }
+  result.stationType = stationType;
+  result.category = stationTypeCategory(stationType);
+
+  // Optional "Portrait" modifier after stand types
+  if (parts[idx] === 'Portrait') idx++;
 
   // SlotConfig
   const slotMatch = SLOT_CONFIGS.find(s => parts[idx] === s);
-  if (slotMatch) {
-    result.slotConfig = slotMatch;
-    idx++;
-  }
+  if (slotMatch) { result.slotConfig = slotMatch; idx++; }
 
-  // PropType
+  // PropType — check against known list; unknown tokens become part of behaviorName
   const propMatch = PROP_TYPES.find(p => parts[idx] === p);
-  if (propMatch) {
-    result.propType = propMatch;
-    idx++;
-  }
+  if (propMatch) { result.propType = propMatch; idx++; }
 
-  // Optional CharacterTag (CHR_X / STU / ER / GNT / KID)
-  if (parts[idx] === 'CHR' || parts[idx] === 'STU' || parts[idx] === 'ER' || parts[idx] === 'GNT' || parts[idx] === 'KID') {
+  // Character tag: STU | ADU | ER | GNT | KID | GOB | ELF | KNE | CEN | CHR
+  if (CHARACTER_TAGS.includes(parts[idx])) {
     result.characterTag = parts[idx];
     result.isCharacterSpecific = true;
     idx++;
-    // CHR_Name takes two tokens
     if (result.characterTag === 'CHR' && parts[idx]) {
-      result.characterTag = 'CHR_' + parts[idx];
-      idx++;
+      result.characterTag = 'CHR_' + parts[idx++];
     }
   }
 
-  // Gender detection from remaining tokens and full name
-  if (/\bHuman_M\b|_M_|_Male_/.test(base)) result.gender = 'M';
-  else if (/\bHuman_F\b|_F_|_Female_/.test(base)) result.gender = 'F';
+  // Gender detection from full name (if not already set from prefix)
+  if (!result.gender) {
+    if (/Human_M_|_Human_M\b|_M_med|_M\./.test(base)) result.gender = 'M';
+    else if (/Human_F_|_Human_F\b|_F_med|_F\./.test(base)) result.gender = 'F';
+  }
 
-  // BehaviorName = everything remaining joined
+  // Everything remaining = behavior name
   result.behaviorName = parts.slice(idx).join('_') || 'Default';
 
   return result;
@@ -362,70 +411,119 @@ async function listFilesRecursive(dirPath, maxDepth = 12, currentDepth = 0) {
  */
 async function scanAnimations(contentRoot, onProgress) {
   const progress = onProgress || (() => {});
+  const root = contentRoot.replace(/[\\/]$/, '');
 
-  progress('Scanning directory tree…', 5);
+  // -------------------------------------------------------------------------
+  // Step 1: Scan ARK data assets from Gameplay\Stations\ARK_Files (recursive)
+  // -------------------------------------------------------------------------
+  progress('Scanning ARK data assets…', 5);
 
-  // Scan under Stations subfolder if available, else full Content
-  const stationsPath = contentRoot.replace(/[\\/]$/, '') + '\\Gameplay\\Stations';
-  let files = await listFilesRecursive(stationsPath);
+  const arkFilesPath = root + '\\Gameplay\\Stations\\ARK_Files';
+  let arkAssetFiles = await listFilesRecursive(arkFilesPath);
 
-  // If Stations not found, try full Content scan
-  if (!files.length) {
-    progress('Stations folder not found, scanning full Content tree…', 8);
-    files = await listFilesRecursive(contentRoot);
+  if (!arkAssetFiles.length) {
+    // Fallback: try the raw Gameplay\Stations path
+    progress('ARK_Files not found, trying Gameplay\\Stations…', 8);
+    const stationsPath = root + '\\Gameplay\\Stations';
+    arkAssetFiles = await listFilesRecursive(stationsPath);
   }
 
-  progress(`Found ${files.length} files, parsing…`, 20);
+  // Filter to .uasset files that look like ARK / DA / VPAK assets
+  const arkDataFiles = arkAssetFiles.filter(f =>
+    (f.name || '').endsWith('.uasset') && UE_ASSET_PREFIXES_RE.test(f.name || '')
+  );
 
-  // Filter to UE asset files (uasset or just named files with station naming)
-  const assetFiles = files.filter(f => {
-    const name = f.name || '';
-    return UE_ASSET_PREFIXES_RE.test(name) || name.endsWith('.uasset');
-  });
+  progress(`Found ${arkDataFiles.length} ARK data assets, parsing…`, 20);
 
-  progress(`Identified ${assetFiles.length} potential animation assets…`, 35);
+  // -------------------------------------------------------------------------
+  // Step 2: Scan _anm animation sequence files from Animation\Stations\Human
+  // -------------------------------------------------------------------------
+  progress('Scanning animation sequence files…', 25);
 
-  // Group by ARK name (strip extension)
-  const arkMap = {};      // arkName -> { parsed, filePath, subAnims: [], linkedVpak, linkedDa }
-  const behaviorMap = {}; // daName -> { parsed, filePath, vpaks: [], arks: [] }
-  const orphans = [];
+  const animStationsPath = root + '\\Animation\\Stations\\Human';
+  let anmFiles = await listFilesRecursive(animStationsPath);
 
-  for (const f of assetFiles) {
+  if (!anmFiles.length) {
+    // Fallback: check Animation\Stations directly
+    const animStationsAlt = root + '\\Animation\\Stations';
+    anmFiles = await listFilesRecursive(animStationsAlt);
+  }
+
+  const anmSeqFiles = anmFiles.filter(f => (f.name || '').endsWith('.uasset'));
+
+  progress(`Found ${anmSeqFiles.length} animation sequence files…`, 35);
+
+  // -------------------------------------------------------------------------
+  // Step 3: Build ARK map from data assets
+  // -------------------------------------------------------------------------
+  const arkMap     = {}; // arkName -> { parsed, filePath, subAnims: [], ... }
+  const behaviorMap = {};
+
+  for (const f of arkDataFiles) {
     const baseName = f.name.replace(/\.uasset$/, '');
     const parsed = parseAssetName(baseName);
     if (!parsed) continue;
 
     if (parsed.prefix === 'ARK') {
       if (!arkMap[baseName]) {
-        arkMap[baseName] = { name: baseName, parsed, filePath: f.path, subAnims: [], linkedVpak: null, linkedDa: null };
+        arkMap[baseName] = {
+          name: baseName, parsed, filePath: f.path,
+          subAnims: [], linkedVpak: null, linkedDa: null,
+        };
       }
     } else if (parsed.prefix === 'DA') {
       if (!behaviorMap[baseName]) {
         behaviorMap[baseName] = { name: baseName, parsed, filePath: f.path, vpaks: [], arks: [] };
       }
     } else if (parsed.prefix === 'VPAK') {
-      // VPAK links to ARK with same suffix
       const arkEquiv = baseName.replace(/^VPAK_/, 'ARK_');
       if (!arkMap[arkEquiv]) {
-        arkMap[arkEquiv] = { name: arkEquiv, parsed: parseAssetName(arkEquiv), filePath: null, subAnims: [], linkedVpak: null, linkedDa: null };
+        arkMap[arkEquiv] = {
+          name: arkEquiv, parsed: parseAssetName(arkEquiv), filePath: null,
+          subAnims: [], linkedVpak: null, linkedDa: null,
+        };
       }
       arkMap[arkEquiv].linkedVpak = f.path;
     }
   }
 
-  // Second pass: scan for _anm sub-files that belong to an ARK
-  // Pattern: they live in the same folder and their name contains the ARK name as a prefix
-  for (const f of files) {
+  // -------------------------------------------------------------------------
+  // Step 4: Match _anm sequence files to their parent ARK
+  //
+  // Strategy: an _anm file belongs to an ARK if its base name starts with
+  // the ARK name followed by '_' (exact prefix match, case-insensitive).
+  // Fall back to longest-prefix match when an exact match isn't found.
+  // -------------------------------------------------------------------------
+  progress('Matching animations to ARKs…', 55);
+
+  // Build a lookup: lowerArkName -> arkName (for case-insensitive matching)
+  const arkNameLower = {};
+  for (const arkName of Object.keys(arkMap)) {
+    arkNameLower[arkName.toLowerCase()] = arkName;
+  }
+
+  // Sort ARK names longest-first so that more-specific ARKs are matched before
+  // shorter names that share the same prefix.
+  const arkNamesSorted = Object.keys(arkMap).sort((a, b) => b.length - a.length);
+
+  for (const f of anmSeqFiles) {
     const base = f.name.replace(/\.uasset$/, '');
-    // Find which ARK this _anm belongs to
-    for (const arkName of Object.keys(arkMap)) {
-      if (base.startsWith(arkName + '_') || base === arkName) {
-        const classification = classifyAnm(base);
-        classification.raw = base;
-        classification.filePath = f.path;
-        arkMap[arkName].subAnims.push(classification);
+    const baseLower = base.toLowerCase();
+
+    let matchedArk = null;
+    for (const arkName of arkNamesSorted) {
+      const arkLower = arkName.toLowerCase();
+      if (baseLower === arkLower || baseLower.startsWith(arkLower + '_')) {
+        matchedArk = arkName;
         break;
       }
+    }
+
+    if (matchedArk) {
+      const classification = classifyAnm(base);
+      classification.raw = base;
+      classification.filePath = f.path;
+      arkMap[matchedArk].subAnims.push(classification);
     }
   }
 
@@ -435,31 +533,36 @@ async function scanAnimations(contentRoot, onProgress) {
   const arks = Object.values(arkMap).map(ark => {
     const score = ark.parsed ? scoreArk(ark) : null;
 
-    // Split sub-animations into non-parented (primary/viewable) and parented (children/variants)
     const nonParentedAnims = ark.subAnims.filter(a => !a.isParented);
     const parentedAnims    = ark.subAnims.filter(a =>  a.isParented);
+
+    const stationType = ark.parsed?.stationType || 'Unknown';
 
     return {
       ...ark,
       score,
       id: ark.name,
-      // Primary viewable animations within this ARK (non-parented)
       nonParentedAnims,
       parentedAnims,
-      // Extract display-friendly fields
-      sitType:      ark.parsed?.sitType || 'Unknown',
+      stationType,
+      category:     ark.parsed?.category || stationTypeCategory(stationType),
       slotConfig:   ark.parsed?.slotConfig || '?',
-      propType:     ark.parsed?.propType || 'Unknown',
+      propType:     ark.parsed?.propType || '',
       behaviorName: ark.parsed?.behaviorName || '',
       characterTag: ark.parsed?.characterTag || null,
       gender:       ark.parsed?.gender || null,
-      isStaging:    ark.filePath ? ark.filePath.includes('NewBehaviors') : false,
+      isStaging:    ark.filePath ? ark.filePath.toLowerCase().includes('newbehaviors') : false,
+      // Backward-compat alias used by display code
+      get sitType() { return this.stationType; },
     };
   });
 
-  // Sort by sitType, then slotConfig, then name
+  // Sort by category, then stationType, then slotConfig, then name
+  const CAT_ORDER = { sit: 0, stand: 1, prone: 2, transition: 3, other: 4, unknown: 5 };
   arks.sort((a, b) => {
-    const st = (a.sitType || '').localeCompare(b.sitType || '');
+    const co = (CAT_ORDER[a.category] || 4) - (CAT_ORDER[b.category] || 4);
+    if (co !== 0) return co;
+    const st = (a.stationType || '').localeCompare(b.stationType || '');
     if (st !== 0) return st;
     const sc = (a.slotConfig || '').localeCompare(b.slotConfig || '');
     if (sc !== 0) return sc;
@@ -547,4 +650,9 @@ export {
   scoreArk,
   isLikelyParented,
   applyUeParentageData,
+  stationTypeCategory,
+  STATION_TYPES_SIT,
+  STATION_TYPES_STAND,
+  STATION_TYPES_PRONE,
+  ALL_KNOWN_STATION_TYPES,
 };
