@@ -696,8 +696,11 @@ export default function AnimationViewerView() {
               script + '\ntry:\n    with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f:\n        _f.write(_result if isinstance(_result, str) else str(_result))\nexcept Exception as _e:\n    pass'
             );
 
-            // Read result file
-            var text = await window.appAPI.callTauriCommand('read_text_file', { path: outPath });
+            // Read result file via run_powershell (callTauriCommand not available in extensions)
+            var psResult = await window.appAPI.run_powershell({
+              script: "Get-Content -Path '" + outPath.replace(/'/g, "''") + "' -Raw -Encoding UTF8",
+            });
+            var text = typeof psResult === 'string' ? psResult : (psResult?.stdout || psResult?.output || psResult?.result || '');
             if (text && text.trim()) ueArkData = JSON.parse(text.trim());
           } catch (pe) {
             parseError = String(pe.message || pe);
@@ -812,8 +815,9 @@ export default function AnimationViewerView() {
         'import json\n_result = json.dumps("PONG")\n' +
         'with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f: _f.write(_result)'
       );
-      var t1 = await window.appAPI.callTauriCommand('read_text_file', { path: outPath }).catch(function(e) { return 'READ ERROR: ' + e; });
-      addDebugEntry('ping test — expect "PONG" in file read', r1, t1, null);
+      var psR = await window.appAPI.run_powershell({ script: "Get-Content -Path '" + outPath.replace(/'/g, "''") + "' -Raw -Encoding UTF8" }).catch(function(e) { return 'READ ERROR: ' + e; });
+      var t1 = typeof psR === 'string' ? psR : (psR?.stdout || psR?.output || JSON.stringify(psR));
+      addDebugEntry('ping test — file contents (expect \\"PONG\\")', r1, t1, null);
     } catch (e) {
       addDebugEntry('ping test', null, null, String(e.message || e));
     }

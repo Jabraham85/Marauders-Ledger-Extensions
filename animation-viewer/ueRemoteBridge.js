@@ -709,10 +709,24 @@ class UERemoteBridge {
 
     await this.executePython(wrapped);
 
-    // Read the file back via Tauri
+    // Read the file back via PowerShell bridge (callTauriCommand is not
+    // exposed to extensions — run_powershell is the correct API)
     const api = window.appAPI;
-    if (!api || !api.callTauriCommand) throw new Error('appAPI.callTauriCommand not available');
-    const text = await api.callTauriCommand('read_text_file', { path: outPath });
+    if (!api) throw new Error('appAPI not available');
+
+    let text = '';
+    if (api.run_powershell) {
+      const safeOut = outPath.replace(/'/g, "''");
+      const r = await api.run_powershell({
+        script: `Get-Content -Path '${safeOut}' -Raw -Encoding UTF8`,
+      });
+      text = typeof r === 'string' ? r : (r?.stdout || r?.output || r?.result || '');
+    } else if (api.readTextFile) {
+      text = await api.readTextFile(outPath);
+    } else {
+      throw new Error('No file-read API available (run_powershell / readTextFile)');
+    }
+
     if (!text || !text.trim()) return null;
     return JSON.parse(text.trim());
   }
