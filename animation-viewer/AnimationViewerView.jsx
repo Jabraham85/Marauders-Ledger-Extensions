@@ -523,27 +523,34 @@ var ExportJobRow = memo(function ExportJobRow({ job, onCancel }) {
 // ---------------------------------------------------------------------------
 // Sequence clip
 // ---------------------------------------------------------------------------
-var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, onDragStart, isDragging, onAssignProp, onRemoveProp }) {
+var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, onDragStart, onDragOver, isDragging, isDropTarget, onAssignProp, onRemoveProp }) {
   var color = anmTypeColor(clip.animLabel);
   var hasVideo = !!clip.videoPath;
+  var hasUe = !!clip.uePath;
   var hasProp = !!clip.propName;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative' }}>
       <div
-        data-clip-index={index}
         onPointerDown={function(e) { e.currentTarget.setPointerCapture(e.pointerId); onDragStart(e, index); }}
+        onPointerEnter={function() { onDragOver(index); }}
         style={{
           width: 160, borderRadius: 6,
-          background: color + '18', border: '2px solid ' + color + '55', borderLeft: '4px solid ' + color,
+          background: color + '18',
+          border: isDropTarget ? '2px dashed ' + color : '2px solid ' + color + '55',
+          borderLeft: '4px solid ' + color,
           display: 'flex', flexDirection: 'column', gap: 2,
           padding: '6px 8px 6px 8px', cursor: isDragging ? 'grabbing' : 'grab',
           opacity: isDragging ? 0.45 : 1, userSelect: 'none', touchAction: 'none', position: 'relative',
+          transform: isDropTarget && !isDragging ? 'scale(1.04)' : 'none',
+          transition: 'transform 0.1s, border 0.1s',
         }}
       >
-        {/* Header row: position badge + slot label + video dot */}
+        {/* Header row: position badge + slot label + status dots */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
           <span style={{ fontSize: 9, fontWeight: 700, color: '#475569', background: '#1e293b', borderRadius: 3, padding: '1px 4px', minWidth: 16, textAlign: 'center' }}>#{index + 1}</span>
           <span style={{ fontSize: 10, fontWeight: 700, color, textTransform: 'uppercase', letterSpacing: '0.06em', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.animLabel || 'Anim'}</span>
+          <span title={hasUe ? 'UE path available — can play live' : 'No UE path'}
+            style={{ width: 7, height: 7, borderRadius: '50%', background: hasUe ? '#a78bfa' : '#334155', flexShrink: 0 }} />
           <span title={hasVideo ? 'Video export matched' : 'No video export yet'}
             style={{ width: 7, height: 7, borderRadius: '50%', background: hasVideo ? '#4ade80' : '#334155', flexShrink: 0 }} />
         </div>
@@ -769,6 +776,7 @@ export default function AnimationViewerView() {
   var seqIndexRef = useRef(0);
   var dragRef = useRef({ active: false, fromIndex: -1, toIndex: -1 });
   var [dragFrom, setDragFrom] = useState(-1);
+  var [dragOver, setDragOver] = useState(-1);
 
   // Prop browser
   var [props, setProps] = useState([]);          // fetched from UE
@@ -1326,11 +1334,6 @@ export default function AnimationViewerView() {
     dragRef.current = { active: true, fromIndex: index, toIndex: index };
     setDragFrom(index);
 
-    function onMove(ev) {
-      var els = document.elementsFromPoint(ev.clientX / getZoom(), ev.clientY / getZoom());
-      var target = els.find(function(el) { return el.dataset && el.dataset.clipIndex !== undefined; });
-      if (target) dragRef.current.toIndex = parseInt(target.dataset.clipIndex, 10);
-    }
     function onUp() {
       var from = dragRef.current.fromIndex; var to = dragRef.current.toIndex;
       if (from !== to && from >= 0 && to >= 0) {
@@ -1338,10 +1341,18 @@ export default function AnimationViewerView() {
           var next = [...prev]; var item = next.splice(from, 1)[0]; next.splice(to, 0, item); return next;
         });
       }
-      dragRef.current = { active: false, fromIndex: -1, toIndex: -1 }; setDragFrom(-1);
-      window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp);
+      dragRef.current = { active: false, fromIndex: -1, toIndex: -1 };
+      setDragFrom(-1);
+      setDragOver(-1);
+      window.removeEventListener('pointerup', onUp);
     }
-    window.addEventListener('pointermove', onMove); window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  function handleSeqDragOver(index) {
+    if (!dragRef.current.active) return;
+    dragRef.current.toIndex = index;
+    setDragOver(index);
   }
 
   function handlePlaySequence() {
@@ -1373,6 +1384,42 @@ export default function AnimationViewerView() {
       setPreviewVideoSrc(null);
       return [];
     });
+  }
+
+  // Play the sequence live in UE viewport, chaining clips with duration-based delays.
+  // Uses clip.uePath (from ARK connection data) — no MP4 exports required.
+  var ueSeqTimersRef = useRef([]);
+
+  function handlePlayInUESequence() {
+    var bridge = bridgeRef.current;
+    if (!bridge || !bridge.isConnected) { showToast('Connect UE first.', 'warn'); return; }
+    var clips = sequence.filter(function(c) { return c.uePath; });
+    if (!clips.length) { showToast('No clips have a UE asset path. Scan from UE first.', 'warn'); return; }
+
+    // Cancel any running sequence
+    ueSeqTimersRef.current.forEach(clearTimeout);
+    ueSeqTimersRef.current = [];
+
+    var delay = 0;
+    clips.forEach(function(clip, i) {
+      var skel = resolveSkeletonPath(config, clip, clip);
+      var dur = clip.durationMs || 4000; // use fetched duration or default 4s
+      var t = setTimeout(function() {
+        bridge.playAnimationInUE(clip.uePath, skel);
+        showToast((i + 1) + '/' + clips.length + ' ▶ ' + (clip.animLabel || clip.animRaw), 'info');
+      }, delay);
+      ueSeqTimersRef.current.push(t);
+      delay += dur + 200; // 200ms gap between clips
+    });
+    showToast('UE sequence started — ' + clips.length + ' clips, ~' + Math.round(delay / 1000) + 's total', 'ok');
+  }
+
+  function handleStopUESequence() {
+    ueSeqTimersRef.current.forEach(clearTimeout);
+    ueSeqTimersRef.current = [];
+    var bridge = bridgeRef.current;
+    if (bridge && bridge.isConnected) bridge.stopAnimationInUE();
+    showToast('UE sequence stopped.', 'info');
   }
 
   function handleSortBySlot() {
@@ -1861,16 +1908,26 @@ export default function AnimationViewerView() {
             </span>
             <div style={{ flex: 1 }} />
             {sequence.length > 1 && (
-              <button onClick={handleSortBySlot} style={S.btn('ghost')} title="Sort by TrIn → Idle → TrOut order">⇅ Sort Slot</button>
+              <button onClick={handleSortBySlot} style={S.btn('ghost')} title="Sort by TrIn → Idle → TrOut order">⇅ Slot Order</button>
             )}
             {sequence.length > 0 && (
               <>
-                <button onClick={handlePlaySequence} style={S.btn('primary')}>▶ Play Sequence</button>
+                {/* UE live preview — plays without needing MP4 exports */}
+                {ueStatus === 'connected' && (
+                  <button onClick={handlePlayInUESequence} style={S.btn('primary')} title="Play sequence live in UE viewport (no export needed)">▶ Preview in UE</button>
+                )}
+                {ueStatus === 'connected' && ueSeqTimersRef.current.length > 0 && (
+                  <button onClick={handleStopUESequence} style={S.btn('danger')} title="Stop UE sequence">■ Stop</button>
+                )}
+                {/* Video preview — requires matched MP4 exports */}
+                {sequence.some(function(c) { return c.videoPath; }) && (
+                  <button onClick={handlePlaySequence} style={S.btn('ghost')} title="Play matched video exports in sequence">▶ Video Stitch</button>
+                )}
                 {ueStatus === 'connected' && props.length === 0 && (
-                  <button onClick={handleFetchProps} style={S.btn('ghost')} title="Fetch props from UE">⬡ Load Props</button>
+                  <button onClick={handleFetchProps} style={S.btn('ghost')} title="Fetch props from UE">⬡ Props</button>
                 )}
                 <button onClick={handleExportSequenceJson} style={S.btn('ghost')}>↓ JSON</button>
-                <button onClick={function() { setSequence([]); setSeqPlaying(false); setPreviewVideoSrc(null); }} style={S.btn('danger')}>Clear</button>
+                <button onClick={function() { handleStopUESequence(); setSequence([]); setSeqPlaying(false); setPreviewVideoSrc(null); }} style={S.btn('danger')}>Clear</button>
               </>
             )}
           </div>
@@ -1904,7 +1961,9 @@ export default function AnimationViewerView() {
                     <SequenceClip key={clip.clipId} clip={clip} index={idx} total={sequence.length}
                       onRemove={function(i) { setSequence(function(prev) { return prev.filter(function(_, j) { return j !== i; }); }); }}
                       onDragStart={handleSeqDragStart}
+                      onDragOver={handleSeqDragOver}
                       isDragging={dragFrom === idx}
+                      isDropTarget={dragOver === idx && dragFrom !== idx}
                       onAssignProp={function(clipId) { setPendingClipId(clipId); setShowPropPicker(true); if (props.length === 0 && ueStatus === 'connected') handleFetchProps(); }}
                       onRemoveProp={handleRemoveProp}
                     />
