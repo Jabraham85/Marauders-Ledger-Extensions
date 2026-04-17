@@ -355,6 +355,7 @@ export default function BoardCanvas({
   const eraseSessionRef = useRef(null);
   const panMovedRef    = useRef(false);
   const nodesRef       = useRef(nodes);
+  const edgesRef       = useRef(edges);
   const animFrameRef   = useRef(null);
   const editTitleRef   = useRef(null);
 
@@ -637,6 +638,7 @@ export default function BoardCanvas({
   // ── Effects ───────────────────────────────────────────────────────────────
   useEffect(() => { viewRef.current = view; }, [view]);
   useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  useEffect(() => { edgesRef.current = edges; }, [edges]);
   useEffect(() => { if (editingNodeId && editTitleRef.current) { editTitleRef.current.focus(); editTitleRef.current.select(); } }, [editingNodeId]);
   useEffect(() => { onStartEdgeRef.current    = onStartEdge; },    [onStartEdge]);
   useEffect(() => { onCompleteEdgeRef.current = onCompleteEdge; }, [onCompleteEdge]);
@@ -710,7 +712,7 @@ export default function BoardCanvas({
       if (rerouteDragRef.current) {
         const { edgeId, rerouteIdx } = rerouteDragRef.current;
         setRerouteDragPos(pt);
-        const edge = (edges || []).find(e => e.id === edgeId);
+        const edge = (edgesRef.current || []).find(e => e.id === edgeId);
         if (edge) {
           const rr = [...(edge.reroutes || [])];
           rr[rerouteIdx] = { ...rr[rerouteIdx], x: pt.x, y: pt.y };
@@ -1206,10 +1208,6 @@ export default function BoardCanvas({
           backgroundPosition: `${view.x % (32 * view.scale)}px ${view.y % (32 * view.scale)}px`,
         }} />
 
-        {/* Radial vignette */}
-        <div className="absolute inset-0 pointer-events-none" style={{
-          background: 'radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.3) 100%)',
-        }} />
 
         {/* World transform container */}
         <div className="absolute left-0 top-0 origin-top-left" style={{
@@ -1272,12 +1270,12 @@ export default function BoardCanvas({
                     style={{ pointerEvents: 'stroke', cursor: 'pointer' }}
                     onMouseEnter={() => setHoveredEdgeId(edge.id)}
                     onMouseLeave={() => setHoveredEdgeId(null)}
+                    onDoubleClick={(e) => { e.stopPropagation(); e.preventDefault(); }}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (editingEdgeId === edge.id) return;
                       const now = Date.now();
                       const prev = edgeClickRef.current;
-                      // Manual double-click detection (WebView2 doesn't fire dblclick on SVG paths)
                       if (prev && prev.edgeId === edge.id && now - prev.time < 400) {
                         edgeClickRef.current = null;
                         const pt = toBoardPoint(e.clientX, e.clientY);

@@ -169,18 +169,32 @@ function normalizeNode(raw) {
   };
 }
 
+function normalizeReroute(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const x = asFinite(raw.x, NaN);
+  const y = asFinite(raw.y, NaN);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { id: String(raw.id || makeId('rr')), x, y };
+}
+
 function normalizeEdge(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const source = String(raw.source || '').trim();
   const target = String(raw.target || '').trim();
   if (!source || !target || source === target) return null;
-  return {
+  const reroutes = Array.isArray(raw.reroutes)
+    ? raw.reroutes.map(normalizeReroute).filter(Boolean)
+    : [];
+  const edge = {
     id: String(raw.id || makeId('edge')),
     source,
     target,
     relationType: String(raw.relationType || 'supports'),
     createdAt: asFinite(raw.createdAt, Date.now()),
   };
+  if (reroutes.length > 0) edge.reroutes = reroutes;
+  if (typeof raw.label === 'string' && raw.label.trim()) edge.label = raw.label.trim();
+  return edge;
 }
 
 function normalizeDrawing(raw) {

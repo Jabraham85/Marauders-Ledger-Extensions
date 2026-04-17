@@ -1,59 +1,325 @@
 {
     "extensions":  [
                        {
-                           "id":  "calendar",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\calendar",
-                           "defaultEnabled":  false,
+                           "id":  "activity",
+                           "name":  "Activity Feed",
                            "version":  "1.0.0",
-                           "category":  "views",
-                           "description":  "Week/day/month calendar view synced with Outlook events and task deadlines.",
+                           "description":  "Chronological feed of all task, department, and note changes.",
                            "author":  "WB Games Studio",
-                           "name":  "Calendar",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\calendar\\manifest.json",
+                           "category":  "views",
+                           "icon":  "activity",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "ai",
+                           "name":  "AI Assistant",
+                           "version":  "2.22.0",
+                           "description":  "Multi-format LLM client (OpenAI / Luna / Anthropic) with Sign-in-with-Claude OAuth + PKCE for using your Claude.ai Pro/Max subscription, plus RAG grounding, agentic workspace, Cursor-style input, trigram search, token budget with post-call enforcement and session-cumulative tracking, image generation, continuous autonomous mode, Agent/Plan/Debug modes, rich inline tool trace cards, and fixed dropdown z-index layering.",
+                           "author":  "WB Games Studio",
+                           "category":  "ai",
+                           "icon":  "sparkles",
+                           "defaultEnabled":  false,
                            "dependencies":  [
 
                                             ],
-                           "icon":  "calendar"
+                           "provides":  {
+                                            "entries":  {
+                                                            "service":  "aiLlmService.js",
+                                                            "view":  "AiChatView.jsx",
+                                                            "settings":  "SettingsBridge.jsx"
+                                                        },
+                                            "view":  {
+                                                         "id":  "ai-chat",
+                                                         "label":  "AI Chat"
+                                                     }
+                                        }
                        },
                        {
                            "id":  "allTasks",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\allTasks",
-                           "defaultEnabled":  false,
+                           "name":  "All Tasks Table",
                            "version":  "1.0.0",
-                           "category":  "views",
                            "description":  "Cross-department table view of every task with sorting and filtering.",
                            "author":  "WB Games Studio",
-                           "name":  "All Tasks Table",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\allTasks\\manifest.json",
+                           "category":  "views",
+                           "icon":  "table",
+                           "defaultEnabled":  false,
                            "dependencies":  [
 
-                                            ],
-                           "icon":  "table"
+                                            ]
                        },
                        {
-                           "id":  "activity",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\activity",
-                           "defaultEnabled":  false,
-                           "version":  "1.0.0",
-                           "category":  "views",
-                           "description":  "Chronological feed of all task, department, and note changes.",
+                           "id":  "animation-viewer",
+                           "name":  "Animation Viewer",
+                           "version":  "2.49.0",
+                           "description":  "Browse, preview, and sequence UE animation assets. v2.49.0: Fix socket-to-slot grouping (AnimStart/End pairs collapsed per slot), fix actor index off-by-one (_A1_ to slot 0), socket find_socket name verification diagnostic.",
                            "author":  "WB Games Studio",
-                           "name":  "Activity Feed",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\activity\\manifest.json",
+                           "category":  "tools",
+                           "icon":  "activity",
+                           "defaultEnabled":  false,
                            "dependencies":  [
 
                                             ],
-                           "icon":  "activity"
+                           "provides":  {
+                                            "view":  {
+                                                         "id":  "animation-viewer",
+                                                         "label":  "Animation Viewer"
+                                                     },
+                                            "entries":  {
+                                                            "view":  "AnimationViewerView.jsx"
+                                                        }
+                                        }
+                       },
+                       {
+                           "id":  "avalanche-jira",
+                           "name":  "Jira Ticket Tool",
+                           "version":  "3.7.6",
+                           "description":  "Jira template and ticket workflow from Avalanche: fetch, list, Kanban, edit, and sync with the same field mapping as the desktop app.",
+                           "author":  "Your Name",
+                           "category":  "integrations",
+                           "icon":  "puzzle",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
+                           "provides":  {
+                                            "entries":  {
+                                                            "view":  "AvalancheView.jsx",
+                                                            "settings":  "AvalancheSettings.jsx",
+                                                            "service":  "service.cjs"
+                                                        },
+                                            "view":  {
+                                                         "id":  "avalanche-jira-view",
+                                                         "label":  "Jira Ticket Tool"
+                                                     }
+                                        },
+                           "config":  {
+                                          "jiraBaseUrl":  {
+                                                              "type":  "string",
+                                                              "label":  "Jira base URL",
+                                                              "default":  "",
+                                                              "description":  "Your site URL only (no /jira path). Example: https://your-company.atlassian.net"
+                                                          },
+                                          "jiraEmail":  {
+                                                            "type":  "string",
+                                                            "label":  "Jira email (API user)",
+                                                            "default":  ""
+                                                        },
+                                          "jiraApiToken":  {
+                                                               "type":  "password",
+                                                               "label":  "Jira API token",
+                                                               "default":  ""
+                                                           },
+                                          "defaultProjectKey":  {
+                                                                    "type":  "string",
+                                                                    "label":  "Default project key",
+                                                                    "default":  "SUNDANCE"
+                                                                },
+                                          "startupSync":  {
+                                                              "type":  "boolean",
+                                                              "label":  "Run background sync on open (when credentials set)",
+                                                              "default":  true
+                                                          }
+                                      }
+                       },
+                       {
+                           "id":  "calendar",
+                           "name":  "Calendar",
+                           "version":  "1.0.0",
+                           "description":  "Week/day/month calendar view synced with Outlook events and task deadlines.",
+                           "author":  "WB Games Studio",
+                           "category":  "views",
+                           "icon":  "calendar",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "chess",
+                           "name":  "Wizard\u0027s Chess",
+                           "version":  "1.3.7",
+                           "description":  "Two-player chess with live challenges, timed and casual (untimed) games, move history replay, drag-to-move, encrypted in-game chat, lobby your-turn alerts, undo requests, leaderboard, and solo play (both sides or vs bot). Synced via shared folder for multiplayer across the studio.",
+                           "author":  "WB Games Studio",
+                           "category":  "community",
+                           "icon":  "puzzle",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
+                           "provides":  {
+                                            "entries":  {
+                                                            "view":  "ChessView.jsx",
+                                                            "settings":  "ChessSettings.jsx",
+                                                            "service":  "service.cjs"
+                                                        },
+                                            "view":  {
+                                                         "id":  "chess",
+                                                         "label":  "Wizard\u0027s Chess"
+                                                     }
+                                        },
+                           "config":  {
+                                          "sharedFolderPath":  {
+                                                                   "type":  "string",
+                                                                   "label":  "Shared Chess Folder (network path for multiplayer sync)",
+                                                                   "default":  "S:\\JoseAbraham\\extensions\\chess\\shared"
+                                                               },
+                                          "pollInterval":  {
+                                                               "type":  "number",
+                                                               "label":  "Poll Interval (seconds)",
+                                                               "default":  5
+                                                           },
+                                          "enableNotifications":  {
+                                                                      "type":  "boolean",
+                                                                      "label":  "Enable notifications (challenges, turns, messages)",
+                                                                      "default":  true
+                                                                  },
+                                          "enableChat":  {
+                                                             "type":  "boolean",
+                                                             "label":  "Enable in-game encrypted chat",
+                                                             "default":  true
+                                                         },
+                                          "defaultTimeControl":  {
+                                                                     "type":  "select",
+                                                                     "label":  "Default Time Control",
+                                                                     "default":  "10",
+                                                                     "options":  [
+                                                                                     {
+                                                                                         "value":  "1",
+                                                                                         "label":  "1 minute (Bullet)"
+                                                                                     },
+                                                                                     {
+                                                                                         "value":  "3",
+                                                                                         "label":  "3 minutes (Blitz)"
+                                                                                     },
+                                                                                     {
+                                                                                         "value":  "5",
+                                                                                         "label":  "5 minutes (Rapid)"
+                                                                                     },
+                                                                                     {
+                                                                                         "value":  "10",
+                                                                                         "label":  "10 minutes (Rapid)"
+                                                                                     },
+                                                                                     {
+                                                                                         "value":  "30",
+                                                                                         "label":  "30 minutes (Classical)"
+                                                                                     },
+                                                                                     {
+                                                                                         "value":  "0",
+                                                                                         "label":  "Casual (untimed)"
+                                                                                     }
+                                                                                 ]
+                                                                 }
+                                      }
+                       },
+                       {
+                           "id":  "confluence",
+                           "name":  "Confluence Integration",
+                           "version":  "1.2.8",
+                           "description":  "Sync and search Confluence pages via Atlassian API. Feeds AI context and glossary.",
+                           "author":  "WB Games Studio",
+                           "category":  "integrations",
+                           "icon":  "book",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
+                           "provides":  {
+                                            "view":  {
+                                                         "id":  "confluence",
+                                                         "label":  "Confluence"
+                                                     },
+                                            "entries":  {
+                                                            "view":  "ConfluenceView.jsx"
+                                                        }
+                                        }
+                       },
+                       {
+                           "id":  "cue-tracker",
+                           "name":  "GrudgeDB",
+                           "version":  "3.5.1",
+                           "description":  "GrudgeDB v3.5.1 â€” Wwise Browser auto-navigates to Music (Migrated). Ctrl+Click / Shift+Click multi-cell selection with bulk edit.",
+                           "author":  "WB Games Audio",
+                           "category":  "tools",
+                           "icon":  "activity",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
+                           "provides":  {
+                                            "view":  {
+                                                         "id":  "cue-tracker",
+                                                         "label":  "GrudgeDB"
+                                                     },
+                                            "entries":  {
+                                                            "view":  "CueTrackerView.jsx",
+                                                            "settings":  "CueTrackerSettings.jsx",
+                                                            "service":  "service.cjs"
+                                                        }
+                                        },
+                           "config":  {
+                                          "sharedDbPath":  {
+                                                               "type":  "string",
+                                                               "label":  "Shared Database File (network drive path for team sync)",
+                                                               "default":  "S:\\JoseAbraham\\extensions\\cue-tracker\\cue-tracker-db.json"
+                                                           },
+                                          "workspaceRoot":  {
+                                                                "type":  "string",
+                                                                "label":  "Default Wwise Workspace Root",
+                                                                "default":  ""
+                                                            },
+                                          "wwisePort":  {
+                                                            "type":  "number",
+                                                            "label":  "WAAPI Port (Wwise Authoring API HTTP port, default 8090)",
+                                                            "default":  8090
+                                                        },
+                                          "jiraBaseUrl":  {
+                                                              "type":  "string",
+                                                              "label":  "Jira Base URL override (leave blank to auto-detect from domain)",
+                                                              "default":  ""
+                                                          }
+                                      }
+                       },
+                       {
+                           "id":  "darkMode",
+                           "name":  "Dark Mode",
+                           "version":  "1.2.0",
+                           "description":  "Toggle between light and dark theme. v1.2.0 adds CSS baseline fix for guaranteed text visibility in all dark mode views.",
+                           "author":  "WB Games Studio",
+                           "category":  "appearance",
+                           "icon":  "moon",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "dataBackup",
+                           "name":  "Data Backup \u0026 Export",
+                           "version":  "1.0.0",
+                           "description":  "Export/import all data as JSON, or export tasks as CSV.",
+                           "author":  "WB Games Studio",
+                           "category":  "tools",
+                           "icon":  "download",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
                        },
                        {
                            "id":  "gameDesign",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\gameDesign",
-                           "defaultEnabled":  true,
-                           "version":  "2.5.6",
-                           "category":  "views",
-                           "description":  "Game Design Board v2.5.1: UE Blueprint-style pins + bezier edges, reroute waypoints (double-click wire to add, drag to reposition, right-click to remove).",
-                           "author":  "WB Games Studio",
                            "name":  "Game Design Studio",
+                           "version":  "2.5.6",
+                           "description":  "Game Design Board v2.2: Drag-to-connect (drag from any port dot to target node for instant edge), right-click edge to pick connection type or delete, Connections legend repositioned top-left. Plus v2.1: 8-port system, videoPlayer/imageNode types, SVG icons, bottom toolbar.",
+                           "author":  "WB Games Studio",
+                           "category":  "views",
+                           "icon":  "puzzle",
+                           "defaultEnabled":  true,
+                           "dependencies":  [
+
+                                            ],
                            "provides":  {
                                             "entries":  {
                                                             "view":  "GameDesignBoardView.jsx"
@@ -62,440 +328,216 @@
                                                          "id":  "gameDesign",
                                                          "label":  "Game Design Studio"
                                                      }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\gameDesign\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "puzzle"
-                       },
-                       {
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\slack",
-                           "id":  "slack",
-                           "category":  "integrations",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\slack\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "name":  "Slack Integration",
-                           "description":  "Sync and search Slack messages via Tauri HTTP proxy. Provides context for AI reports.",
-                           "version":  "1.1.0",
-                           "defaultEnabled":  false,
-                           "author":  "WB Games Studio",
-                           "icon":  "chat",
-                           "provides":  {
-                                            "entries":  {
-                                                            "popover":  "SlackPopover.jsx",
-                                                            "view":  "SlackDigestView.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "slack",
-                                                         "label":  "Slack Digest"
-                                                     }
-                                        },
-                           "suspended":  true
-                       },
-                       {
-                           "id":  "confluence",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\confluence",
-                           "defaultEnabled":  false,
-                           "version":  "1.2.7",
-                           "category":  "integrations",
-                           "description":  "Sync and search Confluence pages via Tauri HTTP proxy. Feeds AI context and glossary.",
-                           "author":  "WB Games Studio",
-                           "name":  "Confluence Integration",
-                           "provides":  {
-                                            "entries":  {
-                                                            "popover":  "ConfluencePopover.jsx",
-                                                            "view":  "ConfluenceView.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "confluence",
-                                                         "label":  "Confluence"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\confluence\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "book"
-                       },
-                       {
-                           "id":  "outlook",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\outlook",
-                           "defaultEnabled":  false,
-                           "version":  "1.1.0",
-                           "category":  "integrations",
-                           "description":  "Schedule meetings, view calendar events, and search contacts via Outlook COM through Tauri PowerShell bridge.",
-                           "author":  "WB Games Studio",
-                           "name":  "Outlook Integration",
-                           "provides":  {
-                                            "entries":  {
-                                                            "popover":  "OutlookPopover.jsx",
-                                                            "modal":  "OutlookMeetingModal.jsx"
-                                                        }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\outlook\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "mail"
-                       },
-                       {
-                           "id":  "onenote",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\onenote",
-                           "defaultEnabled":  false,
-                           "version":  "1.1.0",
-                           "category":  "integrations",
-                           "description":  "Two-way sync with Microsoft OneNote via COM through Tauri PowerShell bridge. Replaces built-in notes when active.",
-                           "author":  "WB Games Studio",
-                           "name":  "OneNote Integration",
-                           "provides":  {
-                                            "entries":  {
-                                                            "popover":  "OnenotePopover.jsx"
-                                                        }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\onenote\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "notebook"
-                       },
-                       {
-                           "id":  "miro",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\miro",
-                           "defaultEnabled":  false,
-                           "version":  "1.1.0",
-                           "category":  "integrations",
-                           "description":  "Browse, embed, and edit Miro boards via Tauri HTTP proxy. Board content indexed for AI context.",
-                           "author":  "WB Games Studio",
-                           "name":  "Miro Integration",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\miro\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "miro"
-                       },
-                       {
-                           "id":  "avalanche-jira",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\avalanche-jira",
-                           "defaultEnabled":  false,
-                           "version":  "3.7.1",
-                           "category":  "integrations",
-                           "description":  "Jira template and ticket workflow from Avalanche: fetch, list, Kanban, edit, and sync with the same field mapping as the desktop app.",
-                           "author":  "Your Name",
-                           "name":  "Jira Ticket Tool",
-                           "provides":  {
-                                            "entries":  {
-                                                            "view":  "AvalancheView.jsx",
-                                                            "service":  "service.cjs",
-                                                            "settings":  "AvalancheSettings.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "avalanche-jira-view",
-                                                         "label":  "Jira Ticket Tool"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\avalanche-jira\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "puzzle"
-                       },
-                       {
-                           "id":  "ai",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\ai",
-                           "defaultEnabled":  false,
-                           "version":  "2.9.1",
-                           "category":  "ai",
-                           "description":  "Multi-format LLM client supporting Ollama, OpenAI, and custom endpoints. RAG-aware chat with professor agent routing, extended search mode, Deep Dive, and cost estimation. Every response shows ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œFormat as BoardÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â and ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œFormat as MissionÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â buttons to convert grounded answers without a separate RAG query.",
-                           "author":  "WB Games Studio",
-                           "name":  "AI Assistant",
-                           "provides":  {
-                                            "entries":  {
-                                                            "view":  "AiChatView.jsx",
-                                                            "service":  "aiLlmService.js"
-                                                        },
-                                            "view":  {
-                                                         "id":  "ai-chat",
-                                                         "label":  "AI Chat"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\ai\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "sparkles"
-                       },
-                       {
-                           "id":  "knowledgeSources",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\knowledgeSources",
-                           "defaultEnabled":  false,
-                           "version":  "1.0.7",
-                           "category":  "ai",
-                           "description":  "Add custom files (PDF, DOCX, Excel, CSV, TXT), URLs, or entire wiki sites to expand the AI knowledge base.",
-                           "author":  "WB Games Studio",
-                           "name":  "Knowledge Sources",
-                           "provides":  {
-                                            "entries":  {
-                                                            "settings":  "KnowledgeSourcesPanel.jsx"
-                                                        }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\knowledgeSources\\manifest.json",
-                           "dependencies":  [
-                                                "ai"
-                                            ],
-                           "icon":  "book"
-                       },
-                       {
-                           "id":  "rag",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\rag",
-                           "defaultEnabled":  false,
-                           "version":  "1.6.5",
-                           "category":  "ai",
-                           "description":  "Procedural retrieval-augmented generation with BM25, classic concentric-ring mode, LLM query expansion and reranking, professor agent domain exclusions and specialty weights, Deep Dive multi-round exhaustive search with pre-flight estimate and user confirmation. Integrates into the AI Assistant when both are enabled.",
-                           "author":  "WB Games Studio",
-                           "name":  "Procedural RAG Engine",
-                           "provides":  {
-                                            "entries":  {
-                                                            "settings":  "RagView.jsx",
-                                                            "service":  "ragService.js"
-                                                        }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\rag\\manifest.json",
-                           "dependencies":  [
-                                                "ai"
-                                            ],
-                           "icon":  "sparkles"
-                       },
-                       {
-                           "id":  "potterdb",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\potterdb",
-                           "defaultEnabled":  false,
-                           "version":  "1.1.0",
-                           "category":  "ai",
-                           "description":  "Syncs 5000+ characters, 300+ spells, and 160+ potions from the Wizarding World into the RAG index. Data persists across restarts ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â one sync is all you need.",
-                           "author":  "WB Games Studio",
-                           "name":  "Harry Potter Lore (Potter DB)",
-                           "provides":  {
-                                            "entries":  {
-                                                            "service":  "potterdbService.js"
-                                                        }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\potterdb\\manifest.json",
-                           "dependencies":  [
-                                                "rag"
-                                            ],
-                           "icon":  "sparkles"
+                                        }
                        },
                        {
                            "id":  "glossary",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\glossary",
-                           "defaultEnabled":  false,
+                           "name":  "Glossary \u0026 Spellcheck",
                            "version":  "1.0.0",
-                           "category":  "tools",
                            "description":  "Auto-extract technical terms from Confluence for spellcheck dictionary.",
                            "author":  "WB Games Studio",
-                           "name":  "Glossary and Spellcheck",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\glossary\\manifest.json",
+                           "category":  "tools",
+                           "icon":  "glossary",
+                           "defaultEnabled":  false,
                            "dependencies":  [
                                                 "confluence"
-                                            ],
-                           "icon":  "glossary"
-                       },
-                       {
-                           "id":  "notifications",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\notifications",
-                           "defaultEnabled":  false,
-                           "version":  "1.0.0",
-                           "category":  "tools",
-                           "description":  "Bell icon alerts for overdue and upcoming task deadlines.",
-                           "author":  "WB Games Studio",
-                           "name":  "Deadline Notifications",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\notifications\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "bell"
-                       },
-                       {
-                           "id":  "dataBackup",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\dataBackup",
-                           "defaultEnabled":  false,
-                           "version":  "1.0.0",
-                           "category":  "tools",
-                           "description":  "Export/import all data as JSON, or export tasks as CSV.",
-                           "author":  "WB Games Studio",
-                           "name":  "Data Backup and Export",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\dataBackup\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "download"
-                       },
-                       {
-                           "id":  "darkMode",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\darkMode",
-                           "defaultEnabled":  false,
-                           "version":  "1.2.0",
-                           "category":  "appearance",
-                           "description":  "Toggle between light and dark theme. v1.2.0 adds CSS baseline fix for guaranteed text visibility in all dark mode views.",
-                           "author":  "WB Games Studio",
-                           "name":  "Dark Mode",
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\darkMode\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "moon"
-                       },
-                       {
-                           "id":  "minesweeper",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\minesweeper",
-                           "defaultEnabled":  false,
-                           "version":  "1.0.0",
-                           "category":  "community",
-                           "description":  "Classic Minesweeper game. Take a break without leaving the Ledger.",
-                           "author":  "Studio Tools",
-                           "name":  "Minesweeper",
-                           "provides":  {
-                                            "entries":  {
-                                                            "view":  "MinesweeperView.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "minesweeper",
-                                                         "label":  "Minesweeper"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\minesweeper\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "puzzle"
-                       },
-                       {
-                           "id":  "cue-tracker",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\cue-tracker",
-                           "defaultEnabled":  false,
-                           "version":  "3.3.8",
-                           "category":  "tools",
-                           "description":  "GrudgeDB v3. Music cue SSOT ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â Groups + Cues tabs, per-version Variants (stems/segments), multi-reviewer Review, References overlay. Optional: Game Design Board integration.",
-                           "author":  "WB Games Audio",
-                           "name":  "GrudgeDB",
-                           "provides":  {
-                                            "entries":  {
-                                                            "view":  "CueTrackerView.jsx",
-                                                            "service":  "service.cjs",
-                                                            "settings":  "CueTrackerSettings.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "cue-tracker",
-                                                         "label":  "GrudgeDB"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\cue-tracker\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "activity"
+                                            ]
                        },
                        {
                            "id":  "interop-hub",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\interop-hub",
-                           "defaultEnabled":  false,
+                           "name":  "Interop Hub",
                            "version":  "1.1.0",
-                           "category":  "tools",
                            "description":  "Cross-extension interoperability monitor with event stream, compatibility scan, and integration guidance.",
                            "author":  "WB Games Studio",
-                           "name":  "Interop Hub",
+                           "category":  "tools",
+                           "icon":  "activity",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
                            "provides":  {
                                             "entries":  {
-                                                            "settings":  "InteropHubSettings.jsx",
-                                                            "view":  "InteropHubView.jsx"
+                                                            "view":  "InteropHubView.jsx",
+                                                            "settings":  "InteropHubSettings.jsx"
                                                         },
                                             "view":  {
                                                          "id":  "interop-hub",
                                                          "label":  "Interop Hub"
                                                      }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\interop-hub\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "activity"
+                                        }
                        },
                        {
-                           "id":  "chess",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\chess",
-                           "defaultEnabled":  false,
-                           "version":  "1.3.7",
-                           "category":  "community",
-                           "description":  "Two-player chess with live challenges, timed and casual (untimed) games, move history replay, pointer drag-to-move, encrypted in-game chat, lobby your-turn alerts, undo requests, leaderboard, solo play (both sides or vs bot), and speed chess. Synced via shared folder for multiplayer.",
+                           "id":  "knowledgeSources",
+                           "name":  "Knowledge Sources",
+                           "version":  "1.4.2",
+                           "description":  "Knowledge Sources Hub with disk-persisted site crawling (wiki/generic), Potter DB REST API connector with shard output, UE Content resharding, Confluence sync, shared shard management, and taxonomy grouping.",
                            "author":  "WB Games Studio",
-                           "name":  "Wizard\u0027s Chess",
+                           "category":  "ai",
+                           "icon":  "book",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+                                                "ai"
+                                            ],
                            "provides":  {
                                             "entries":  {
-                                                            "view":  "ChessView.jsx",
-                                                            "service":  "service.cjs",
-                                                            "settings":  "ChessSettings.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "chess",
-                                                         "label":  "Wizard\u0027s Chess"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\chess\\manifest.json",
+                                                            "settings":  "KnowledgeSourcesPanel.jsx"
+                                                        }
+                                        }
+                       },
+                       {
+                           "id":  "minesweeper",
+                           "name":  "Minesweeper",
+                           "version":  "1.0.0",
+                           "description":  "Classic Minesweeper game â€” take a break without leaving the Ledger.",
+                           "author":  "Studio Tools",
+                           "category":  "community",
+                           "icon":  "puzzle",
+                           "defaultEnabled":  false,
                            "dependencies":  [
 
                                             ],
-                           "icon":  "puzzle"
+                           "provides":  {
+                                            "view":  {
+                                                         "id":  "minesweeper",
+                                                         "label":  "Minesweeper",
+                                                         "component":  "./MinesweeperView.jsx"
+                                                     },
+                                            "entries":  {
+                                                            "view":  "MinesweeperView.jsx"
+                                                        }
+                                        },
+                           "config":  {
+                                          "defaultDifficulty":  {
+                                                                    "type":  "select",
+                                                                    "label":  "Default Difficulty",
+                                                                    "default":  "beginner",
+                                                                    "options":  [
+                                                                                    {
+                                                                                        "value":  "beginner",
+                                                                                        "label":  "Beginner (9x9, 10 mines)"
+                                                                                    },
+                                                                                    {
+                                                                                        "value":  "intermediate",
+                                                                                        "label":  "Intermediate (16x16, 40 mines)"
+                                                                                    },
+                                                                                    {
+                                                                                        "value":  "expert",
+                                                                                        "label":  "Expert (30x16, 99 mines)"
+                                                                                    }
+                                                                                ]
+                                                                }
+                                      }
+                       },
+                       {
+                           "id":  "notifications",
+                           "name":  "Deadline Notifications",
+                           "version":  "1.0.0",
+                           "description":  "Bell icon alerts for overdue and upcoming task deadlines.",
+                           "author":  "WB Games Studio",
+                           "category":  "tools",
+                           "icon":  "bell",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "onenote",
+                           "name":  "OneNote Integration",
+                           "version":  "1.0.0",
+                           "description":  "Two-way sync with Microsoft OneNote. When active, replaces the built-in note system with your OneNote notebooks. Use Ctrl+Alt+Space to capture quick notes from anywhere.",
+                           "author":  "WB Games Studio",
+                           "category":  "integrations",
+                           "icon":  "notebook",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "outlook",
+                           "name":  "Outlook Integration",
+                           "version":  "1.0.0",
+                           "description":  "Schedule meetings, view calendar events, and search contacts via Outlook.",
+                           "author":  "WB Games Studio",
+                           "category":  "integrations",
+                           "icon":  "mail",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ]
+                       },
+                       {
+                           "id":  "potterdb",
+                           "name":  "Harry Potter Lore (Potter DB)",
+                           "version":  "1.2.0",
+                           "description":  "Syncs 5000+ characters, 300+ spells, and 160+ potions from the Wizarding World into the RAG index. Data persists across restarts â€” one sync is all you need.",
+                           "author":  "WB Games Studio",
+                           "category":  "ai",
+                           "icon":  "sparkles",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+                                                "rag"
+                                            ],
+                           "provides":  {
+                                            "entries":  {
+                                                            "service":  "potterdbService.js"
+                                                        }
+                                        }
                        },
                        {
                            "id":  "quick-links",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\quick-links",
-                           "defaultEnabled":  false,
-                           "version":  "1.5.2",
-                           "category":  "tools",
-                           "description":  "Track and launch your most-visited websites, apps, Confluence pages, and Jira tickets. Sorted by frequency so your go-to links are always on top.",
-                           "author":  "Jose Abraham",
                            "name":  "Quick Links",
+                           "version":  "1.5.2",
+                           "description":  "Track and launch your most-visited websites, apps, Confluence pages, and Jira tickets. Sorted by frequency so your go-to links are always on top.",
+                           "author":  "WB Games Studio",
+                           "category":  "tools",
+                           "icon":  "activity",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+
+                                            ],
                            "provides":  {
-                                            "entries":  {
-                                                            "view":  "QuickLinksView.jsx"
-                                                        },
                                             "view":  {
                                                          "id":  "quick-links",
                                                          "label":  "Quick Links"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\quick-links\\manifest.json",
-                           "dependencies":  [
-
-                                            ],
-                           "icon":  "activity"
+                                                     },
+                                            "entries":  {
+                                                            "view":  "QuickLinksView.jsx"
+                                                        }
+                                        }
                        },
                        {
-                           "id":  "animation-viewer",
-                           "dirPath":  "S:\\JoseAbraham\\extensions\\animation-viewer",
-                           "defaultEnabled":  false,
-                           "version":  "1.4.0",
-                           "category":  "tools",
-                           "description":  "Browse, preview, and sequence UE animation assets. Scans the local Content folder, matches video exports, connects to UE Remote Control for live preview and one-click MP4 export via Movie Render Queue.",
+                           "id":  "rag",
+                           "name":  "Procedural RAG Engine",
+                           "version":  "1.6.7",
+                           "description":  "Procedural retrieval-augmented generation with concentric ring search, five Hogwarts professor agents, dual-registry architecture, and improved shard loader (sourceLabel + sourceKind from JSONL). Zero AI dependencies at search time.",
                            "author":  "WB Games Studio",
-                           "name":  "Animation Viewer",
+                           "category":  "ai",
+                           "icon":  "sparkles",
+                           "defaultEnabled":  false,
+                           "dependencies":  [
+                                                "ai"
+                                            ],
                            "provides":  {
                                             "entries":  {
-                                                            "view":  "AnimationViewerView.jsx"
-                                                        },
-                                            "view":  {
-                                                         "id":  "animation-viewer",
-                                                         "label":  "Animation Viewer"
-                                                     }
-                                        },
-                           "manifestPath":  "S:\\JoseAbraham\\extensions\\animation-viewer\\manifest.json",
+                                                            "service":  "ragService.js",
+                                                            "settings":  "RagView.jsx"
+                                                        }
+                                        }
+                       },
+                       {
+                           "id":  "slack",
+                           "name":  "Slack Integration",
+                           "version":  "1.0.0",
+                           "description":  "Sync and search Slack messages. Provides context for AI reports.",
+                           "author":  "WB Games Studio",
+                           "category":  "integrations",
+                           "icon":  "chat",
+                           "defaultEnabled":  false,
                            "dependencies":  [
 
-                                            ],
-                           "icon":  "activity"
+                                            ]
                        }
                    ]
 }

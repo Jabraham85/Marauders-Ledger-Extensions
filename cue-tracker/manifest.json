@@ -1,8 +1,8 @@
 {
   "id": "cue-tracker",
   "name": "GrudgeDB",
-  "version": "3.3.8",
-  "description": "GrudgeDB v3. Music cue SSOT — Groups + Cues tabs, per-version Variants (stems/segments auto-parsed by filename), multi-reviewer Review, References overlay. Optional integration: Game Design Board (→ Board button in Groups when installed).",
+  "version": "3.5.1",
+  "description": "GrudgeDB v3.5.1 — Wwise Browser auto-navigates to Music (Migrated). Ctrl+Click / Shift+Click multi-cell selection with bulk edit.",
   "author": "WB Games Audio",
   "category": "tools",
   "icon": "activity",
@@ -29,6 +29,11 @@
       "type": "string",
       "label": "Default Wwise Workspace Root",
       "default": ""
+    },
+    "wwisePort": {
+      "type": "number",
+      "label": "WAAPI Port (Wwise Authoring API HTTP port, default 8090)",
+      "default": 8090
     },
     "jiraBaseUrl": {
       "type": "string",

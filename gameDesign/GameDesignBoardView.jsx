@@ -948,11 +948,17 @@ export default function GameDesignBoardView() {
         return Number.isFinite(si) && Number.isFinite(ti) && si >= 0 && ti >= 0
           && si < nodeIds.length && ti < nodeIds.length && si !== ti;
       })
-      .map((e) => createEdge({
-        source: nodeIds[Number(e.sourceIndex)],
-        target: nodeIds[Number(e.targetIndex)],
-        relationType: e.relationType || 'supports',
-      }));
+      .map((e) => {
+        var edge = createEdge({
+          source: nodeIds[Number(e.sourceIndex)],
+          target: nodeIds[Number(e.targetIndex)],
+          relationType: e.relationType || 'supports',
+        });
+        if (Array.isArray(e.reroutes) && e.reroutes.length > 0) {
+          edge.reroutes = e.reroutes;
+        }
+        return edge;
+      });
     applyBoardMutation((prev) => ({
       ...prev,
       nodes: [...prev.nodes, ...newNodes],

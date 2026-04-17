@@ -1,7 +1,7 @@
 {
   "id": "confluence",
   "name": "Confluence Integration",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "description": "Sync and search Confluence pages via Atlassian API. Feeds AI context and glossary.",
   "author": "WB Games Studio",
   "category": "integrations",

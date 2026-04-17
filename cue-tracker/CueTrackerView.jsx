@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 
+const useLayoutEffect = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : useEffect;
+
 /* ═══════════════════════════════════════════════════════════════════
    CUE TRACKER v3.0  —  GrudgeDB two-view music production database
    View 1  Groups Table  Bird's-eye flat table, one row per group.
@@ -30,9 +32,15 @@ const SYNC_INTERVAL    = 30000;
 const COMPOSING_STATUSES = ['Not Started','In Progress','Written','Ready for Review','Approved','Fixed Notes','Omit'];
 const IMPL_STATUSES      = ['Not Started','In Progress','Complete','Tested and Mixed','Fixed Notes'];
 const REVIEWER_STATUSES  = ['','Approved','Fixed Notes','Needs Revision'];
-const CHAPTERS = ['Intro Day One','Autumn','Winter','Spring','Climax','Epilogue','Systemic','Brand Fantasy','Companion Quests','Side Quests','Other'];
-const PRODUCTION_TYPES   = ['Virtual','Mix Mode','Full Record',"Chuck's Studio",'TBD'];
-const CUE_TYPES          = ['IN GAME','CINEMATIC','MENU','AMBIENT','SYSTEMIC'];
+const CHAPTERS = ['Intro','Day One','Autumn','Winter','Spring','Climax','Epilogue','Systemic','Brand Fantasy','Companion Quests','Side Quests','Other'];
+const PRODUCTION_TYPES   = ['TBD','Virtual','Mix Mode','Full Record',"Chuck's Studio"];
+const CUE_TYPES          = ['Mission/Cin','Combat','Explore','Diagetic','UI','Stinger','Other'];
+/** Placeholder / empty cells — high enough contrast on light parchment and dark-themed tables */
+const PL_MUTED = 'rgba(210, 198, 182, 0.95)';
+const PL_MUTED_SOFT = 'rgba(195, 182, 165, 0.92)';
+/** Empty / not-yet-filled fields — warm amber-grey, distinct from body text and from PL_MUTED (disabled) */
+const PL_UNSET = 'rgba(195, 175, 140, 0.88)';
+const COL_RESIZE_MIN = 44;
 
 const COMPOSING_COLORS = {
   'Not Started':      { bg:'rgba(120,120,120,0.15)',text:'#999',      border:'rgba(120,120,120,0.35)' },
@@ -137,52 +145,113 @@ function isPreviewableMedia(path) {
 }
 
 // ─── Tauri Bridge ───────────────────────────────────────────────────
+const CT_DEBUG = true;
 async function invoke(cmd, args) {
   const fn = window.electronAPI?.tauriInvoke;
-  if (!fn) return null;
-  try { return await fn(cmd, args || {}); }
-  catch (err) { console.error('[CueTracker] invoke failed:', cmd, err); return null; }
+  if (!fn) {
+    if (CT_DEBUG) console.warn('[CT:invoke] NO tauriInvoke — electronAPI:', typeof window.electronAPI, 'keys:', window.electronAPI ? Object.keys(window.electronAPI).slice(0, 10) : 'n/a');
+    return null;
+  }
+  if (CT_DEBUG) console.log('[CT:invoke]', cmd);
+  try {
+    const result = await fn(cmd, args || {});
+    if (CT_DEBUG) console.log('[CT:invoke] OK', cmd, '→', typeof result === 'string' ? result.slice(0, 120) : result);
+    return result;
+  } catch (err) {
+    console.error('[CT:invoke] FAIL', cmd, err);
+    return null;
+  }
 }
 async function readTextFile(path)          { return invoke('marketplace_read_text_file', { path }); }
 async function writeTextFile(path,contents){ return invoke('marketplace_write_text_file', { path, contents }); }
 async function pathExists(path)            { return !!(await invoke('marketplace_path_exists', { path })); }
 async function runPS(script) {
+  if (CT_DEBUG) console.log('[CT:runPS] script length:', script.length, 'snippet:', script.trim().slice(0, 80));
   const r = await invoke('run_powershell', { script });
+  if (CT_DEBUG) console.log('[CT:runPS] result:', JSON.stringify(r).slice(0, 200));
   return r || { exit_code: -1, stdout: '', stderr: '' };
 }
 
+// TopMost owner form ensures dialog appears ABOVE the Tauri window
+// (CREATE_NO_WINDOW on the PowerShell process means ShowDialog() has no parent → opens behind).
+const PS_TOPMOST_OWNER = `
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; StartPosition = 'Manual'; Location = (New-Object System.Drawing.Point(-9999,-9999)); Size = (New-Object System.Drawing.Size(1,1)) }
+  $owner.Show(); $owner.Hide()
+`.trim();
+
 async function browseAnyFile(startDir) {
+  if (CT_DEBUG) console.log('[CT:browseAnyFile] called, startDir:', startDir);
   const init = startDir ? `$d.InitialDirectory = '${startDir.replace(/'/g,"''")}'` : '';
   const r = await runPS(`
-    Add-Type -AssemblyName System.Windows.Forms
+    ${PS_TOPMOST_OWNER}
     $d = New-Object System.Windows.Forms.OpenFileDialog
     $d.Filter = 'All files (*.*)|*.*'
     $d.Multiselect = $false
     ${init}
-    if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+    if ($d.ShowDialog($owner) -eq 'OK') { $d.FileName }
+    $owner.Dispose()
   `);
-  return r.stdout?.trim() || null;
+  const path = r.stdout?.trim() || null;
+  if (CT_DEBUG) console.log('[CT:browseAnyFile] →', path);
+  return path;
 }
 
 async function browseMediaFile(startDir) {
   const init = startDir ? `$d.InitialDirectory = '${startDir.replace(/'/g,"''")}'` : '';
   const r = await runPS(`
-    Add-Type -AssemblyName System.Windows.Forms
+    ${PS_TOPMOST_OWNER}
     $d = New-Object System.Windows.Forms.OpenFileDialog
     $d.Filter = 'Audio/Video (*.wav;*.mp3;*.mp4)|*.wav;*.mp3;*.mp4|All files (*.*)|*.*'
     $d.Multiselect = $false
     ${init}
-    if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+    if ($d.ShowDialog($owner) -eq 'OK') { $d.FileName }
+    $owner.Dispose()
   `);
   return r.stdout?.trim() || null;
 }
 
+/** Multiple files — full paths (Tauri WebView has no File.path on drag/drop). */
+async function browseAnyFilesMultiple() {
+  if (CT_DEBUG) console.log('[CT:browseAnyFilesMultiple] called');
+  const r = await runPS(`
+    ${PS_TOPMOST_OWNER}
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Filter = 'All files (*.*)|*.*'
+    $d.Multiselect = $true
+    if ($d.ShowDialog($owner) -eq 'OK') { [string]::Join([char]10, $d.FileNames) }
+    $owner.Dispose()
+  `);
+  const s = r.stdout?.trim();
+  const paths = !s ? [] : s.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
+  if (CT_DEBUG) console.log('[CT:browseAnyFilesMultiple] →', paths.length, 'files:', paths);
+  return paths;
+}
+
+async function browseMediaFilesMultiple() {
+  if (CT_DEBUG) console.log('[CT:browseMediaFilesMultiple] called');
+  const r = await runPS(`
+    ${PS_TOPMOST_OWNER}
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Filter = 'Audio/Video (*.wav;*.mp3;*.mp4)|*.wav;*.mp3;*.mp4|All files (*.*)|*.*'
+    $d.Multiselect = $true
+    if ($d.ShowDialog($owner) -eq 'OK') { [string]::Join([char]10, $d.FileNames) }
+    $owner.Dispose()
+  `);
+  const s = r.stdout?.trim();
+  const paths = !s ? [] : s.split(/[\r\n]+/).map(x => x.trim()).filter(Boolean);
+  if (CT_DEBUG) console.log('[CT:browseMediaFilesMultiple] →', paths.length, 'files:', paths);
+  return paths;
+}
+
 async function browseFolder() {
   const r = await runPS(`
-    Add-Type -AssemblyName System.Windows.Forms
+    ${PS_TOPMOST_OWNER}
     $d = New-Object System.Windows.Forms.FolderBrowserDialog
     $d.Description = 'Select folder'
-    if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+    if ($d.ShowDialog($owner) -eq 'OK') { $d.SelectedPath }
+    $owner.Dispose()
   `);
   return r.stdout?.trim() || null;
 }
@@ -222,10 +291,107 @@ async function getWavDuration(filePath) {
   return isNaN(dur) ? 0 : dur;
 }
 
+// ─── Drag-and-drop helpers (HTML5 File API — no paths, read content) ────
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+function wavDurationFromFile(file) {
+  return new Promise(resolve => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const buf = new Uint8Array(reader.result);
+        if (buf.length < 44) { resolve(0); return; }
+        const view = new DataView(reader.result);
+        const channels = view.getUint16(22, true);
+        const sampleRate = view.getUint32(24, true);
+        const bitsPerSample = view.getUint16(34, true);
+        if (!sampleRate || !channels || !bitsPerSample) { resolve(0); return; }
+        let pos = 12;
+        while (pos + 8 < buf.length) {
+          const tag = String.fromCharCode(buf[pos], buf[pos+1], buf[pos+2], buf[pos+3]);
+          const size = view.getUint32(pos + 4, true);
+          if (tag === 'data') {
+            resolve(Math.round((size / (channels * (bitsPerSample / 8)) / sampleRate) * 10000) / 10000);
+            return;
+          }
+          pos += 8 + size;
+          if (size % 2 !== 0) pos++;
+        }
+        resolve(0);
+      } catch { resolve(0); }
+    };
+    reader.onerror = () => resolve(0);
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function mediaTypeFromName(name) {
+  const ext = (name || '').split('.').pop().toLowerCase();
+  return ['mp4','mp3','wav'].includes(ext) ? ext : 'other';
+}
+
 async function openPath(filePath) {
   if (!filePath) return;
   const safe = filePath.replace(/'/g,"''");
   await runPS(`Start-Process '${safe}'`);
+}
+
+/** Open Windows Explorer with the file selected (folder view). */
+async function openFileLocation(filePath) {
+  if (!filePath) return;
+  const safe = filePath.replace(/'/g,"''");
+  await runPS(`
+    $p = '${safe}'
+    if (Test-Path -LiteralPath $p) {
+      $full = (Resolve-Path -LiteralPath $p).Path
+      Start-Process explorer.exe -ArgumentList ('/select,' + $full)
+    }
+  `);
+}
+
+/** Prefer opening a Wwise .wproj; otherwise reveal path in Explorer. */
+async function openWwiseLocation(storedPath, workspaceRoot) {
+  if (!storedPath) return;
+  const safe = storedPath.replace(/'/g,"''");
+  const wr = (workspaceRoot || '').replace(/'/g,"''");
+  await runPS(`
+    $p = '${safe}'
+    $root = '${wr}'
+    if ($p -match '\.wproj\s*$' -and (Test-Path -LiteralPath $p)) { Start-Process -FilePath $p; return }
+    if (Test-Path -LiteralPath $p) {
+      $item = Get-Item -LiteralPath $p
+      if ($item -is [System.IO.DirectoryInfo]) {
+        $wproj = Get-ChildItem -Path $p -Filter '*.wproj' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($wproj) { Start-Process -FilePath $wproj.FullName; return }
+      } else {
+        explorer.exe /select,$($item.FullName); return
+      }
+    }
+    if ($root -and (Test-Path -LiteralPath $root)) {
+      $wproj = Get-ChildItem -Path $root -Filter '*.wproj' -Recurse -Depth 3 -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($wproj) { Start-Process -FilePath $wproj.FullName; return }
+    }
+    if (Test-Path -LiteralPath $p) { explorer.exe /select,$((Resolve-Path -LiteralPath $p).Path) }
+  `);
+}
+
+async function browseWwiseProjectFile(startDir) {
+  const init = startDir ? `$d.InitialDirectory = '${startDir.replace(/'/g, "''")}'` : '';
+  const r = await runPS(`
+    Add-Type -AssemblyName System.Windows.Forms
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Filter = 'Wwise Project (*.wproj)|*.wproj|All files (*.*)|*.*'
+    ${init}
+    if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+  `);
+  return r.stdout?.trim() || null;
 }
 
 async function openUrl(url) {
@@ -238,6 +404,128 @@ async function openInP4(location) {
   if (!location) return;
   const safe = location.replace(/'/g,"''").replace(/"/g,'`"');
   await runPS(`Start-Process "p4v" -ArgumentList "-s","${safe}" -ErrorAction SilentlyContinue`);
+}
+
+// ─── WAAPI (Wwise Authoring API) Bridge ─────────────────────────────
+const WAAPI_DEFAULT_PORT = 8090;
+const WAAPI_ROOTS = [
+  '\\Actor-Mixer Hierarchy',
+  '\\Interactive Music Hierarchy',
+  '\\Master-Mixer Hierarchy',
+  '\\Events',
+];
+const WAAPI_TYPE_ICONS = {
+  Project: '\u{1F3AD}', WorkUnit: '\u{1F4C1}', Folder: '\u{1F4C2}', VirtualFolder: '\u{1F4C2}',
+  ActorMixer: '\u{1F3B5}', RandomSequenceContainer: '\u{1F500}', SwitchContainer: '\u{1F501}',
+  BlendContainer: '\u{1F3B6}', Sound: '\u{1F50A}', MusicSegment: '\u{1F3B9}',
+  MusicTrack: '\u{1F3BC}', MusicPlaylistContainer: '\u{1F4CB}', MusicSwitchContainer: '\u{1F501}',
+  Event: '\u26A1', Action: '\u25B6', Bus: '\u{1F4E2}', AuxBus: '\u{1F4E3}',
+  AudioSource: '\u{1F4BF}', SoundBank: '\u{1F4E6}', GameParameter: '\u2699',
+  State: '\u{1F3F7}', StateGroup: '\u{1F3F7}', Switch: '\u{1F504}', SwitchGroup: '\u{1F504}',
+  Trigger: '\u{1F514}', Effect: '\u2728', Attenuation: '\u{1F4E1}',
+};
+const WAAPI_TYPE_COLORS = {
+  Sound: '#4ade80', MusicSegment: '#a78bfa', MusicTrack: '#c084fc', MusicPlaylistContainer: '#60a5fa',
+  MusicSwitchContainer: '#38bdf8', Event: '#facc15', ActorMixer: '#fb923c', Bus: '#2dd4bf',
+  AuxBus: '#2dd4bf', Folder: '#94a3b8', VirtualFolder: '#94a3b8', WorkUnit: '#cbd5e1',
+  RandomSequenceContainer: '#f472b6', SwitchContainer: '#fbbf24', BlendContainer: '#a3e635',
+};
+
+async function waapi(uri, args, options, port) {
+  const p = port || WAAPI_DEFAULT_PORT;
+  const body = JSON.stringify({ uri, args: args || {}, options: options || {} });
+  const safeBody = body.replace(/'/g, "''");
+  const t0 = performance.now();
+  if (CT_DEBUG) console.log('[CT:WAAPI]', uri, 'port:', p);
+  try {
+    const r = await runPS(`
+      try {
+        $r = Invoke-RestMethod -Uri 'http://127.0.0.1:${p}/waapi' -Method Post -ContentType 'application/json' -Body '${safeBody}' -TimeoutSec 5
+        $r | ConvertTo-Json -Depth 20 -Compress
+      } catch {
+        Write-Output ("WAAPI_ERROR:" + $_.Exception.Message)
+      }
+    `);
+    const ms = Math.round(performance.now() - t0);
+    const out = (r.stdout || '').trim();
+    if (out.startsWith('WAAPI_ERROR:')) {
+      const errMsg = out.slice(12);
+      if (CT_DEBUG) console.warn('[CT:WAAPI] ERROR', uri, ms + 'ms', errMsg);
+      return { ok: false, data: null, error: errMsg };
+    }
+    try {
+      const data = JSON.parse(out);
+      if (CT_DEBUG) console.log('[CT:WAAPI] OK', uri, ms + 'ms', JSON.stringify(data).slice(0, 200));
+      return { ok: true, data, error: null };
+    } catch {
+      if (CT_DEBUG) console.log('[CT:WAAPI] OK (non-JSON)', uri, ms + 'ms', out.slice(0, 120));
+      return { ok: true, data: out || null, error: null };
+    }
+  } catch (err) {
+    if (CT_DEBUG) console.error('[CT:WAAPI] THROW', uri, err);
+    return { ok: false, data: null, error: String(err) };
+  }
+}
+
+async function wwisePing(port) {
+  const res = await waapi('ak.wwise.core.getInfo', {}, {}, port);
+  if (!res.ok) return { connected: false, displayName: '', version: '', error: res.error };
+  const d = res.data || {};
+  return {
+    connected: true,
+    displayName: d.displayName || 'Wwise',
+    version: d.version?.displayName || d.version?.major ? `${d.version.major}.${d.version.minor}.${d.version.build}` : '',
+    error: null,
+  };
+}
+
+async function wwiseGetChildren(parentPath, port) {
+  const res = await waapi('ak.wwise.core.object.get', {
+    from: { path: [parentPath] },
+    transform: [{ select: ['children'] }],
+  }, {
+    return: ['name', 'type', 'path', 'id', 'childrenCount'],
+  }, port);
+  if (!res.ok) return { ok: false, children: [], error: res.error };
+  const items = res.data?.return || res.data || [];
+  const arr = Array.isArray(items) ? items : [];
+  return { ok: true, children: arr.map(o => ({
+    name: o.name || '?',
+    type: o.type || 'Unknown',
+    path: o.path || '',
+    id: o.id || '',
+    childrenCount: o.childrenCount ?? -1,
+  })), error: null };
+}
+
+async function wwiseSearch(query, port) {
+  if (!query || query.length < 2) return { ok: true, results: [], error: null };
+  const res = await waapi('ak.wwise.core.object.get', {
+    from: { search: [query] },
+  }, {
+    return: ['name', 'type', 'path', 'id', 'childrenCount'],
+  }, port);
+  if (!res.ok) return { ok: false, results: [], error: res.error };
+  const items = res.data?.return || res.data || [];
+  const arr = Array.isArray(items) ? items : [];
+  return { ok: true, results: arr.map(o => ({
+    name: o.name || '?',
+    type: o.type || 'Unknown',
+    path: o.path || '',
+    id: o.id || '',
+    childrenCount: o.childrenCount ?? -1,
+  })), error: null };
+}
+
+async function wwiseNavigateTo(objectId, port) {
+  if (!objectId) return false;
+  if (CT_DEBUG) console.log('[CT:WAAPI] navigateTo', objectId);
+  const sel = await waapi('ak.wwise.ui.commands.execute', {
+    command: 'FindInProjectExplorerSyncGroup1',
+    objects: [objectId],
+  }, {}, port);
+  await waapi('ak.wwise.ui.bringToForeground', {}, {}, port);
+  return sel.ok;
 }
 
 // ─── Jira API ───────────────────────────────────────────────────────
@@ -403,7 +691,7 @@ async function writeSharedDB(dbPath, store, writerName) {
   const shared  = {
     _meta:    { lastWriter: writerName||'Unknown', lastWriteAt: new Date().toISOString(), writeId },
     projects: store.projects || [],
-    settings: { workspaceRoot: store.settings?.workspaceRoot||'', jiraBaseUrl: store.settings?.jiraBaseUrl||'' },
+    settings: { workspaceRoot: store.settings?.workspaceRoot||'', jiraBaseUrl: store.settings?.jiraBaseUrl||'', wwisePort: store.settings?.wwisePort || WAAPI_DEFAULT_PORT },
   };
   try {
     const jsonStr = JSON.stringify(shared, null, 2);
@@ -493,15 +781,25 @@ function defaultGroup(overrides) {
 function defaultCue(overrides) {
   return {
     id: uid(), name: '', groupId: '', cueType: '', parentCueId: '',
+    descriptors: '',
     estimatedDuration: 0, composer: '',
     composingStatus: 'Not Started', implementationStatus: 'Not Started',
-    ostIncluded: false, ostTitle: '', production: 'Virtual',
-    perforceLocation: '', wwiseLocation: '',
+    ostIncluded: false, ostTitle: '', production: 'TBD',
+    perforceLocation: '', wwiseLocation: '', wwiseObjectId: '',
     versions: [], currentVersionId: '',
     references: [], notes: '',
     lastModifiedBy: '', lastModifiedAt: '',
     ...overrides,
   };
+}
+
+/** Unique default name for new cues */
+function nextNewCueName(existingCues) {
+  const names = new Set((existingCues || []).map(c => String(c.name || '').trim()));
+  if (!names.has('New Cue')) return 'New Cue';
+  let n = 2;
+  while (names.has('New Cue ' + n)) n++;
+  return 'New Cue ' + n;
 }
 
 function defaultVersion(overrides) {
@@ -619,7 +917,7 @@ function buildBoardPatchFromGroup(group, groupCues, workspaceRoot) {
 }
 
 function defaultStore() {
-  return { projects: [], activeProjectId: null, knownNames: [], settings: { workspaceRoot: '', jiraBaseUrl: '', sharedDbPath: DEFAULT_DB_PATH, recentPaths: [], dismissedProjectIds: [] } };
+  return { projects: [], activeProjectId: null, knownNames: [], settings: { workspaceRoot: '', jiraBaseUrl: '', wwisePort: WAAPI_DEFAULT_PORT, sharedDbPath: DEFAULT_DB_PATH, recentPaths: [], dismissedProjectIds: [] } };
 }
 
 // ─── Aggregation ────────────────────────────────────────────────────
@@ -673,6 +971,7 @@ function migrateProjectIfNeeded(project) {
   const cues = (project.cues||[]).filter(c => (c.depth ?? 2) === 2).map(c => defaultCue({
     id: c.id||uid(), name: c.name||'', groupId: byMission[c.mission]||'',
     cueType: c.cueType||'', composer: c.key||'',
+    descriptors: c.descriptors||'',
     composingStatus: statusMap[c.status]||'Not Started',
     notes: c.notes||'', lastModifiedBy: c.lastModifiedBy||'', lastModifiedAt: c.lastModifiedAt||'',
   }));
@@ -776,9 +1075,9 @@ function StatusPill({ value, options, colors, onChange, disabled, small }) {
   }, [open, options, onChange, colors, buildPillDrop]);
 
   const pStyle = { background: c.bg, color: c.text, border: '1px solid ' + c.border, padding: small ? '1px 5px' : '2px 8px', borderRadius: 4, fontSize: small ? 9 : 11, fontWeight: 600, whiteSpace: 'nowrap', userSelect: 'none', display: 'inline-block' };
-  if (!onChange || disabled) return <span style={pStyle}>{value||'—'}</span>;
+  if (!onChange || disabled) return <span style={pStyle} title={value ? String(value) : ''}>{value||'—'}</span>;
   return (
-    <span ref={triggerRef} onClick={toggle} style={{ ...pStyle, cursor: 'pointer' }}>
+    <span ref={triggerRef} onClick={toggle} style={{ ...pStyle, cursor: 'pointer' }} title={value ? String(value) : 'Status'}>
       {value||'—'} <span style={{ fontSize: 7, opacity: 0.7 }}>▾</span>
     </span>
   );
@@ -825,7 +1124,7 @@ function FixedSelect({ value, options, onChange, placeholder, disabled, small })
         'cursor:pointer',
         'border-bottom:1px solid rgba(255,255,255,0.06)',
         'white-space:nowrap',
-        o ? 'color:#e8dcc0' : 'color:rgba(180,160,120,0.45);font-style:italic',
+        o ? 'color:#e8dcc0' : 'color:rgba(210,195,170,0.82);font-style:italic',
       ].join(';');
       item.addEventListener('mouseenter', () => { item.style.background = 'rgba(211,166,37,0.15)'; });
       item.addEventListener('mouseleave', () => { item.style.background = ''; });
@@ -880,12 +1179,12 @@ function FixedSelect({ value, options, onChange, placeholder, disabled, small })
     ...INP, width: '100%', padding: small ? '1px 3px' : '1px 4px',
     fontSize: small ? 10 : 11, cursor: disabled ? 'default' : 'pointer',
     userSelect: 'none', display: 'flex', alignItems: 'center',
-    justifyContent: 'space-between', opacity: disabled ? 0.4 : 1,
+    justifyContent: 'space-between', opacity: disabled ? 0.78 : 1,
   };
   return (
-    <div ref={trigRef} onClick={toggle} style={trigStyle}>
+    <div ref={trigRef} onClick={toggle} style={trigStyle} title={value ? String(value) : (placeholder || '')}>
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
-        {value || <span style={{ color: 'rgba(120,120,120,0.4)', fontStyle: 'italic' }}>{placeholder||'—'}</span>}
+        {value || <span style={{ color: PL_UNSET, fontStyle: 'italic' }}>{placeholder||'—'}</span>}
       </span>
       {!disabled && <span style={{ fontSize: 7, opacity: 0.5, marginLeft: 3, flexShrink: 0 }}>▾</span>}
     </div>
@@ -894,7 +1193,7 @@ function FixedSelect({ value, options, onChange, placeholder, disabled, small })
 
 // ─── EditableCell ────────────────────────────────────────────────────
 // For type="select": renders FixedSelect directly (single-click opens dropdown).
-// For type="text":   double-click activates an inline input.
+// For type="text":   single-click activates an inline input.
 function EditableCell({ value, onCommit, type = 'text', options, placeholder, disabled, mono, datalistId }) {
   // Select cells never need an "editing" state — FixedSelect handles its own open/close
   if (type === 'select') {
@@ -909,7 +1208,6 @@ function EditableCell({ value, onCommit, type = 'text', options, placeholder, di
     );
   }
 
-  // Text cells use double-click to enter edit mode
   const [editing, setEditing] = useState(false);
   const [draft,   setDraft]   = useState('');
   const inputRef = useRef(null);
@@ -917,19 +1215,250 @@ function EditableCell({ value, onCommit, type = 'text', options, placeholder, di
   const commit = useCallback(v => { onCommit(v !== undefined ? v : draft); setEditing(false); }, [draft, onCommit]);
   useEffect(() => { if (editing && inputRef.current) inputRef.current.focus(); }, [editing]);
   const base = { ...INP, width: '100%', padding: '2px 4px', fontSize: 11, fontFamily: mono ? 'monospace' : 'inherit' };
+  const show = value ? String(value) : '';
+  const tip = show || placeholder || '—';
   if (editing) {
     return <input ref={inputRef} type="text" value={draft} onChange={e => setDraft(e.target.value)}
       onBlur={() => commit()} onKeyDown={e => { if (e.key==='Enter') commit(); if (e.key==='Escape') setEditing(false); }}
       list={datalistId} style={base} placeholder={placeholder} onClick={e => e.stopPropagation()} />;
   }
   return (
-    <div onDoubleClick={start} title={disabled ? '' : 'Double-click to edit'}
-      style={{ cursor: disabled ? 'default' : 'text', flex: 1, display: 'flex', alignItems: 'center', minWidth: 0, overflow: 'hidden', ...(disabled ? { opacity: 0.35 } : {}) }}>
+    <div onClick={start} title={disabled ? '' : tip}
+      style={{ cursor: disabled ? 'default' : 'text', flex: 1, display: 'flex', alignItems: 'center', minWidth: 0, overflow: 'hidden', ...(disabled ? { opacity: 0.78 } : {}) }}>
       <span style={{ fontFamily: mono ? 'monospace' : 'inherit', fontSize: 11, display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', width: '100%' }}>
-        {value ? String(value) : <span style={{ color: 'rgba(120,120,120,0.4)', fontStyle: 'italic' }}>{placeholder||'—'}</span>}
+        {show ? show : <span style={{ color: PL_UNSET, fontStyle: 'italic' }}>{placeholder||'—'}</span>}
       </span>
     </div>
   );
+}
+
+const TA_MENU_STYLE = {
+  position: 'fixed',
+  zIndex: 2147483646,
+  maxHeight: 180,
+  overflowY: 'auto',
+  background: '#1a2a1a',
+  border: '1px solid #4a7a4a',
+  borderRadius: 4,
+  boxShadow: '0 6px 20px rgba(0,0,0,0.45)',
+};
+
+/** Parent cue: type to filter non-child cues; pick or clear. Dropdown rendered via portal. */
+function ParentCueTypeahead({ parentId, parentCandidates, currentCueId, onCommitParentId, disabled, nameHint }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const inputRef = useRef(null);
+  const menuRef = useRef(null);
+  const selected = parentId ? (parentCandidates.find(c => c.id === parentId) || { id: parentId, name: nameHint || parentId }) : null;
+  const display = selected ? (selected.name || selected.id) : '';
+
+  const filtered = useMemo(() => {
+    const qq = q.trim().toLowerCase();
+    return parentCandidates.filter(c => c.id !== currentCueId && (!qq || String(c.name || c.id).toLowerCase().includes(qq)));
+  }, [parentCandidates, currentCueId, q]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const pos = () => {
+      const inp = inputRef.current;
+      const menu = menuRef.current;
+      if (!inp || !menu) return;
+      const r = inp.getBoundingClientRect();
+      const z = getViewportZoom();
+      menu.style.left = `${r.left / z}px`;
+      menu.style.top = `${(r.bottom + 2) / z}px`;
+      menu.style.minWidth = `${Math.max(r.width / z, 120)}px`;
+    };
+    pos();
+    window.addEventListener('scroll', pos, true);
+    window.addEventListener('resize', pos);
+    return () => {
+      window.removeEventListener('scroll', pos, true);
+      window.removeEventListener('resize', pos);
+    };
+  }, [open, q, filtered.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const h = e => {
+      if (inputRef.current?.contains(e.target)) return;
+      if (menuRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    document.addEventListener('mousedown', h, true);
+    return () => document.removeEventListener('mousedown', h, true);
+  }, [open]);
+
+  if (disabled) return <span style={{ fontSize: 10, color: PL_MUTED }}>—</span>;
+
+  const menuInner = (
+    <div ref={menuRef} style={TA_MENU_STYLE}>
+      <div
+        onMouseDown={e => { e.preventDefault(); onCommitParentId(''); setOpen(false); setQ(''); }}
+        style={{ padding: '5px 8px', fontSize: 10, color: '#aaa', cursor: 'pointer', borderBottom: '1px solid rgba(255,255,255,0.06)' }}
+      >— Original (no parent) —</div>
+      {filtered.slice(0, 50).map(c => (
+        <div
+          key={c.id}
+          onMouseDown={e => { e.preventDefault(); onCommitParentId(c.id); setOpen(false); setQ(''); }}
+          style={{ padding: '5px 8px', fontSize: 10, color: '#e8dcc0', cursor: 'pointer', borderBottom: '1px solid rgba(255,255,255,0.06)' }}
+        >{c.name || c.id}</div>
+      ))}
+    </div>
+  );
+  return (
+    <div style={{ position: 'relative', flex: 1, minWidth: 0 }} onClick={e => e.stopPropagation()}>
+      <input
+        ref={inputRef}
+        value={open ? q : display}
+        onChange={e => { setQ(e.target.value); setOpen(true); }}
+        onFocus={() => { setQ(display); setOpen(true); }}
+        placeholder="Search parent…"
+        title={display || 'Type to search parents'}
+        style={{ ...INP, width: '100%', fontSize: 10, padding: '2px 4px' }}
+      />
+      {open && menuInner}
+    </div>
+  );
+}
+
+/** Link a child cue: type to filter available cues; portal dropdown. */
+function ChildCueTypeahead({ candidates, onCommitChild }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const inputRef = useRef(null);
+  const menuRef = useRef(null);
+
+  const filtered = useMemo(() => {
+    const qq = q.trim().toLowerCase();
+    return candidates.filter(c => !qq || String(c.name || c.id).toLowerCase().includes(qq));
+  }, [candidates, q]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const pos = () => {
+      const inp = inputRef.current;
+      const menu = menuRef.current;
+      if (!inp || !menu) return;
+      const r = inp.getBoundingClientRect();
+      const z = getViewportZoom();
+      menu.style.left = `${r.left / z}px`;
+      menu.style.top = `${(r.bottom + 2) / z}px`;
+      menu.style.minWidth = `${Math.max(r.width / z, 120)}px`;
+    };
+    pos();
+    window.addEventListener('scroll', pos, true);
+    window.addEventListener('resize', pos);
+    return () => {
+      window.removeEventListener('scroll', pos, true);
+      window.removeEventListener('resize', pos);
+    };
+  }, [open, q, filtered.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const h = e => {
+      if (inputRef.current?.contains(e.target)) return;
+      if (menuRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
+    document.addEventListener('mousedown', h, true);
+    return () => document.removeEventListener('mousedown', h, true);
+  }, [open]);
+
+  const menuInner = (
+    <div ref={menuRef} style={TA_MENU_STYLE}>
+      <div
+        onMouseDown={e => { e.preventDefault(); setOpen(false); setQ(''); }}
+        style={{ padding: '5px 8px', fontSize: 10, color: '#aaa', cursor: 'pointer', borderBottom: '1px solid rgba(255,255,255,0.06)' }}
+      >— Cancel —</div>
+      {filtered.slice(0, 50).map(c => (
+        <div
+          key={c.id}
+          onMouseDown={e => { e.preventDefault(); onCommitChild(c.id); setOpen(false); setQ(''); }}
+          style={{ padding: '5px 8px', fontSize: 10, color: '#e8dcc0', cursor: 'pointer', borderBottom: '1px solid rgba(255,255,255,0.06)' }}
+        >{c.name || c.id}</div>
+      ))}
+    </div>
+  );
+  return (
+    <div style={{ minWidth: 90, flex: 1 }} onClick={e => e.stopPropagation()}>
+      <input
+        ref={inputRef}
+        value={open ? q : ''}
+        onChange={e => { setQ(e.target.value); setOpen(true); }}
+        onFocus={() => { setQ(''); setOpen(true); }}
+        placeholder="+ child"
+        title="Type to search cues to link as child"
+        style={{ ...INP, width: '100%', fontSize: 10, padding: '2px 4px' }}
+      />
+      {open && menuInner}
+    </div>
+  );
+}
+
+/** Paired column resize: handle on the right edge of `leftIdx` moves width between `leftIdx` and `leftIdx+1` only (sum fixed). No-op if move would violate mins — avoids collapsing neighbors. All tracks fixed px (no fr). */
+function useColumnWidths(storageKey, defaults) {
+  const [widths, setWidths] = useState(() => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (Array.isArray(p) && p.length === defaults.length) {
+          return p.map((n, i) => Math.max(COL_RESIZE_MIN, Math.min(900, Number(n) || defaults[i])));
+        }
+      }
+    } catch { /* ignore */ }
+    return [...defaults];
+  });
+  useEffect(() => {
+    try { localStorage.setItem(storageKey, JSON.stringify(widths)); } catch { /* ignore */ }
+  }, [storageKey, widths]);
+  const tableMinW = useMemo(() => widths.reduce((a, b) => a + b, 0), [widths]);
+  const gridTemplate = useMemo(() =>
+    widths.map((w, i) => (i === widths.length - 1 ? `minmax(${w}px, 1fr)` : `${w}px`)).join(' '),
+  [widths]);
+  const startResizeCol = useCallback((leftIdx, e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (leftIdx < 0 || leftIdx > defaults.length - 1) return;
+    let lastX = e.clientX;
+    const onMove = ev => {
+      const dx = ev.clientX - lastX;
+      lastX = ev.clientX;
+      setWidths(ws => {
+        const n = [...ws];
+        if (leftIdx === ws.length - 1) {
+          n[leftIdx] = Math.max(COL_RESIZE_MIN, Math.round(n[leftIdx] + dx));
+          return n;
+        }
+        const a = leftIdx;
+        const b = leftIdx + 1;
+        const total = n[a] + n[b];
+        if (total < COL_RESIZE_MIN * 2) return ws;
+        let na = Math.round(n[a] + dx);
+        let nb = total - na;
+        if (na < COL_RESIZE_MIN) {
+          nb = total - COL_RESIZE_MIN;
+          na = COL_RESIZE_MIN;
+        } else if (nb < COL_RESIZE_MIN) {
+          na = total - COL_RESIZE_MIN;
+          nb = COL_RESIZE_MIN;
+        }
+        if (na < COL_RESIZE_MIN || nb < COL_RESIZE_MIN) return ws;
+        n[a] = na;
+        n[b] = nb;
+        return n;
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }, [defaults.length]);
+  return { widths, setWidths, gridTemplate, tableMinW, startResizeCol };
 }
 
 // ─── MiniPlayer (triangle + seek bar, no volume) ─────────────────────
@@ -992,6 +1521,271 @@ function MiniPlayer({ filePath, workspaceRoot }) {
       </button>
       <div onClick={seek} style={{ flex: 1, height: 3, background: 'rgba(120,120,120,0.2)', borderRadius: 2, cursor: 'pointer', position: 'relative', minWidth: 40 }}>
         <div style={{ position: 'absolute', left: 0, top: 0, height: '100%', width: (progress * 100) + '%', background: '#6BA4FF', borderRadius: 2 }} />
+      </div>
+    </div>
+  );
+}
+
+// ─── Wwise Browser Overlay ──────────────────────────────────────────
+function WwiseTreeNode({ node, depth, selectedId, onSelect, onExpand, expandedIds, childrenMap, loadingIds }) {
+  const hasChildren = node.childrenCount !== 0;
+  const isExpanded = expandedIds.has(node.id);
+  const isLoading = loadingIds.has(node.id);
+  const isSelected = selectedId === node.id;
+  const icon = WAAPI_TYPE_ICONS[node.type] || '\u{1F4C4}';
+  const color = WAAPI_TYPE_COLORS[node.type] || '#94a3b8';
+  const children = childrenMap[node.id] || [];
+
+  return (
+    <div>
+      <div
+        data-wwise-name={node.name}
+        onClick={() => onSelect(node)}
+        style={{
+          display: 'flex', alignItems: 'center', gap: 4, padding: '3px 6px 3px ' + (12 + depth * 16) + 'px',
+          cursor: 'pointer', fontSize: 11, fontFamily: "'Segoe UI', system-ui, sans-serif",
+          background: isSelected ? 'rgba(107,164,255,0.18)' : 'transparent',
+          borderLeft: isSelected ? '2px solid #6BA4FF' : '2px solid transparent',
+        }}
+      >
+        {hasChildren ? (
+          <span onClick={e => { e.stopPropagation(); onExpand(node); }}
+            style={{ width: 14, textAlign: 'center', cursor: 'pointer', fontSize: 8, color: '#94a3b8', userSelect: 'none', flexShrink: 0 }}>
+            {isLoading ? '\u23F3' : isExpanded ? '\u25BC' : '\u25B6'}
+          </span>
+        ) : <span style={{ width: 14, flexShrink: 0 }} />}
+        <span style={{ fontSize: 13, flexShrink: 0 }}>{icon}</span>
+        <span style={{ color, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', flex: 1, minWidth: 0 }}>{node.name}</span>
+        <span style={{ fontSize: 9, color: '#64748b', flexShrink: 0, fontFamily: 'monospace' }}>{node.type}</span>
+      </div>
+      {isExpanded && children.map(ch => (
+        <WwiseTreeNode key={ch.id} node={ch} depth={depth + 1} selectedId={selectedId}
+          onSelect={onSelect} onExpand={onExpand} expandedIds={expandedIds}
+          childrenMap={childrenMap} loadingIds={loadingIds} />
+      ))}
+    </div>
+  );
+}
+
+function WwiseBrowserOverlay({ onClose, onLink, cueName, wwisePort }) {
+  const [connStatus, setConnStatus] = useState(null); // null=checking, {connected, displayName, version, error}
+  const [roots,       setRoots]     = useState([]);
+  const [childrenMap, setChildrenMap] = useState({});
+  const [expandedIds, setExpandedIds] = useState(() => new Set());
+  const [loadingIds,  setLoadingIds]  = useState(() => new Set());
+  const [selectedNode, setSelectedNode] = useState(null);
+  const [searchQuery,  setSearchQuery]  = useState('');
+  const [searchResults, setSearchResults] = useState(null);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searchTimerRef = useRef(null);
+  const port = wwisePort || WAAPI_DEFAULT_PORT;
+
+  useEffect(() => {
+    const onKey = e => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    const AUTO_EXPAND = ['Interactive Music Hierarchy', 'Music (Migrated)'];
+    let cancelled = false;
+    (async () => {
+      const ping = await wwisePing(port);
+      if (cancelled) return;
+      setConnStatus(ping);
+      if (!ping.connected) return;
+      const rootNodes = WAAPI_ROOTS.map(p => ({
+        name: p.replace(/^\\/, ''),
+        type: 'Folder',
+        path: p,
+        id: 'root:' + p,
+        childrenCount: -1,
+      }));
+      setRoots(rootNodes);
+
+      // Best-effort auto-expand: Interactive Music Hierarchy > Containers > Music (Migrated)
+      const expanded = new Set();
+      const children = {};
+      let nodeId = 'root:\\Interactive Music Hierarchy';
+      let nodePath = '\\Interactive Music Hierarchy';
+      for (let i = 0; i < AUTO_EXPAND.length; i++) {
+        if (cancelled) return;
+        const res = await wwiseGetChildren(nodePath, port);
+        if (!res.ok || !res.children.length) break;
+        children[nodeId] = res.children;
+        expanded.add(nodeId);
+        const nextName = AUTO_EXPAND[i + 1];
+        if (!nextName) break;
+        const match = res.children.find(c => c.name === nextName);
+        if (!match) break;
+        nodeId = match.id;
+        nodePath = match.path;
+      }
+      if (cancelled) return;
+      setChildrenMap(prev => ({ ...prev, ...children }));
+      setExpandedIds(prev => new Set([...prev, ...expanded]));
+      // Scroll the last expanded node into view after React renders
+      setTimeout(() => {
+        const el = document.querySelector('[data-wwise-name="Music (Migrated)"]');
+        if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }, 120);
+    })();
+    return () => { cancelled = true; };
+  }, [port]);
+
+  const handleExpand = useCallback(async (node) => {
+    if (expandedIds.has(node.id)) {
+      setExpandedIds(prev => { const s = new Set(prev); s.delete(node.id); return s; });
+      return;
+    }
+    if (childrenMap[node.id]) {
+      setExpandedIds(prev => new Set(prev).add(node.id));
+      return;
+    }
+    setLoadingIds(prev => new Set(prev).add(node.id));
+    const queryPath = node.path.startsWith('root:') ? node.path.slice(5) : node.path;
+    const res = await wwiseGetChildren(queryPath, port);
+    setLoadingIds(prev => { const s = new Set(prev); s.delete(node.id); return s; });
+    if (res.ok) {
+      setChildrenMap(prev => ({ ...prev, [node.id]: res.children }));
+      setExpandedIds(prev => new Set(prev).add(node.id));
+    }
+  }, [expandedIds, childrenMap, port]);
+
+  useEffect(() => {
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    if (!searchQuery || searchQuery.length < 2) { setSearchResults(null); return; }
+    searchTimerRef.current = setTimeout(async () => {
+      setSearchLoading(true);
+      const res = await wwiseSearch(searchQuery, port);
+      setSearchLoading(false);
+      setSearchResults(res.ok ? res.results : []);
+    }, 400);
+    return () => { if (searchTimerRef.current) clearTimeout(searchTimerRef.current); };
+  }, [searchQuery, port]);
+
+  const handleSelect = useCallback((node) => {
+    setSelectedNode(prev => prev?.id === node.id ? null : node);
+  }, []);
+
+  const handleConfirm = () => {
+    if (!selectedNode) return;
+    onLink({
+      wwiseLocation: selectedNode.path || '',
+      wwiseObjectId: selectedNode.id || '',
+      wwiseType: selectedNode.type || '',
+      wwiseName: selectedNode.name || '',
+    });
+    onClose();
+  };
+
+  const OVL = {
+    position: 'fixed', inset: 0, zIndex: 9999,
+    background: 'rgba(10, 8, 6, 0.92)', display: 'flex', flexDirection: 'column',
+  };
+  const HDR = {
+    display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px',
+    borderBottom: '1px solid rgba(212,165,116,0.25)', flexShrink: 0,
+  };
+  const BODY = { flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' };
+
+  const connDot = connStatus === null ? '#facc15' : connStatus.connected ? '#4ade80' : '#f87171';
+  const connLabel = connStatus === null ? 'Connecting...' : connStatus.connected
+    ? `${connStatus.displayName} ${connStatus.version}` : (connStatus.error || 'Not connected');
+
+  const showSearch = searchResults !== null;
+  const displayList = showSearch ? searchResults : roots;
+
+  return (
+    <div style={OVL}>
+      <div style={HDR}>
+        <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--hp-text-dark, #F5E6D0)', fontFamily: "'Cinzel', serif", flex: 1 }}>
+          Wwise Browser
+          {cueName && <span style={{ fontWeight: 400, fontSize: 11, marginLeft: 8, color: '#94a3b8' }}>— linking "{cueName}"</span>}
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 10, color: connStatus?.connected ? '#4ade80' : '#f87171' }}>
+          <span style={{ width: 7, height: 7, borderRadius: '50%', background: connDot, display: 'inline-block', flexShrink: 0 }} />
+          {connLabel}
+        </span>
+        <button onClick={onClose} style={{ background: 'none', border: 'none', color: '#E07070', fontSize: 16, cursor: 'pointer', padding: '0 4px', fontWeight: 700 }}>\u2715</button>
+      </div>
+
+      <div style={{ padding: '8px 16px', borderBottom: '1px solid rgba(212,165,116,0.15)', flexShrink: 0, display: 'flex', gap: 8, alignItems: 'center' }}>
+        <input
+          type="text" value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+          placeholder="Search Wwise objects..."
+          style={{ flex: 1, padding: '6px 10px', fontSize: 12, fontFamily: 'monospace', borderRadius: 4, border: '1px solid rgba(212,165,116,0.3)', background: 'rgba(255,255,255,0.04)', color: 'var(--hp-text-dark, #F5E6D0)', outline: 'none' }}
+        />
+        {searchLoading && <span style={{ fontSize: 10, color: '#facc15' }}>Searching...</span>}
+        {showSearch && !searchLoading && <span style={{ fontSize: 10, color: '#94a3b8' }}>{searchResults.length} results</span>}
+        {showSearch && <button onClick={() => { setSearchQuery(''); setSearchResults(null); }} style={{ fontSize: 9, padding: '3px 8px', borderRadius: 3, border: '1px solid rgba(212,165,116,0.3)', background: 'rgba(212,165,116,0.08)', color: '#D3A625', cursor: 'pointer' }}>Clear</button>}
+      </div>
+
+      <div style={BODY}>
+        {!connStatus?.connected && connStatus !== null && (
+          <div style={{ padding: 24, textAlign: 'center', color: '#f87171', fontSize: 13 }}>
+            <div style={{ fontSize: 28, marginBottom: 10 }}>{'\u26A0'}</div>
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>Cannot connect to Wwise</div>
+            <div style={{ fontSize: 11, color: '#94a3b8', maxWidth: 340, margin: '0 auto', lineHeight: 1.5 }}>
+              Make sure Wwise is running and WAAPI is enabled:<br />
+              <strong>Project &gt; User Preferences &gt; Enable Wwise Authoring API</strong><br />
+              Port: {port}
+            </div>
+          </div>
+        )}
+        {connStatus === null && (
+          <div style={{ padding: 24, textAlign: 'center', color: '#facc15', fontSize: 12 }}>Connecting to Wwise on port {port}...</div>
+        )}
+        {connStatus?.connected && (
+          <div style={{ flex: 1, overflowY: 'auto', padding: '4px 0' }}>
+            {showSearch ? (
+              searchResults.length === 0 ? (
+                <div style={{ padding: 16, textAlign: 'center', color: '#94a3b8', fontSize: 11 }}>No objects found for "{searchQuery}"</div>
+              ) : searchResults.map(r => (
+                <div key={r.id} onClick={() => handleSelect(r)}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: 6, padding: '4px 16px', cursor: 'pointer', fontSize: 11,
+                    background: selectedNode?.id === r.id ? 'rgba(107,164,255,0.18)' : 'transparent',
+                    borderLeft: selectedNode?.id === r.id ? '2px solid #6BA4FF' : '2px solid transparent',
+                  }}>
+                  <span style={{ fontSize: 13, flexShrink: 0 }}>{WAAPI_TYPE_ICONS[r.type] || '\u{1F4C4}'}</span>
+                  <span style={{ color: WAAPI_TYPE_COLORS[r.type] || '#94a3b8', fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{r.name}</span>
+                  <span style={{ fontSize: 9, color: '#64748b', flexShrink: 0, fontFamily: 'monospace' }}>{r.type}</span>
+                  <span style={{ fontSize: 8, color: '#475569', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, textAlign: 'right' }}>{r.path}</span>
+                </div>
+              ))
+            ) : (
+              roots.map(r => (
+                <WwiseTreeNode key={r.id} node={r} depth={0} selectedId={selectedNode?.id}
+                  onSelect={handleSelect} onExpand={handleExpand} expandedIds={expandedIds}
+                  childrenMap={childrenMap} loadingIds={loadingIds} />
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer with selection + confirm */}
+      <div style={{ padding: '8px 16px', borderTop: '1px solid rgba(212,165,116,0.25)', flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10 }}>
+        {selectedNode ? (
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <span style={{ fontSize: 13 }}>{WAAPI_TYPE_ICONS[selectedNode.type] || '\u{1F4C4}'}</span>
+            <span style={{ fontSize: 11, fontWeight: 600, color: WAAPI_TYPE_COLORS[selectedNode.type] || '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{selectedNode.name}</span>
+            <span style={{ fontSize: 9, color: '#64748b', fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{selectedNode.path}</span>
+          </div>
+        ) : (
+          <span style={{ flex: 1, fontSize: 11, color: '#64748b', fontStyle: 'italic' }}>Select an object from the tree above</span>
+        )}
+        <button onClick={handleConfirm} disabled={!selectedNode}
+          style={{
+            padding: '6px 16px', fontSize: 11, fontWeight: 700, borderRadius: 4, cursor: selectedNode ? 'pointer' : 'default',
+            border: '1px solid ' + (selectedNode ? 'rgba(74,222,138,0.5)' : 'rgba(100,116,139,0.3)'),
+            background: selectedNode ? 'rgba(74,222,138,0.12)' : 'rgba(100,116,139,0.06)',
+            color: selectedNode ? '#4ade80' : '#64748b',
+            opacity: selectedNode ? 1 : 0.5,
+          }}>
+          Link to Cue
+        </button>
       </div>
     </div>
   );
@@ -1116,7 +1910,7 @@ function JiraSearchModal({ open, onClose, onSelect }) {
 function AddCueGroupPicker({ open, onClose, groups, onAdd }) {
   const [groupId, setGroupId] = useState('');
   useEffect(() => {
-    if (open && groups.length > 0) setGroupId(groups[0].id);
+    if (open) setGroupId(groups.length > 0 ? groups[0].id : '');
   }, [open, groups]);
   if (!open) return null;
   return (
@@ -1124,11 +1918,12 @@ function AddCueGroupPicker({ open, onClose, groups, onAdd }) {
       <div onClick={e => e.stopPropagation()} style={{ background: 'var(--hp-card, #FFFBF0)', border: '1px solid var(--hp-border, #D4A574)', borderRadius: 8, padding: '18px 22px', width: 340, boxShadow: '0 8px 32px rgba(0,0,0,0.3)' }}>
         <div style={{ fontFamily: 'Cinzel, serif', fontWeight: 700, fontSize: 13, color: 'var(--hp-accent, #D3A625)', marginBottom: 12 }}>Add Cue to Group</div>
         <select value={groupId} onChange={e => setGroupId(e.target.value)} style={{ ...INP, width: '100%', marginBottom: 14 }}>
+          <option value="">— No group —</option>
           {groups.map(g => <option key={g.id} value={g.id}>{g.name||'Unnamed'}</option>)}
         </select>
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
           <button onClick={onClose} style={{ padding: '5px 14px', fontSize: 11, borderRadius: 4, border: '1px solid rgba(120,120,120,0.3)', background: 'rgba(120,120,120,0.1)', color: 'var(--hp-muted, #8B6B5B)', cursor: 'pointer' }}>Cancel</button>
-          <button onClick={() => { if (groupId) { onAdd(groupId); onClose(); } }} style={{ padding: '5px 14px', fontSize: 11, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(211,166,37,0.4)', background: 'rgba(211,166,37,0.15)', color: 'var(--hp-accent, #D3A625)', cursor: 'pointer' }}>Add Cue</button>
+          <button onClick={() => { onAdd(groupId || ''); onClose(); }} style={{ padding: '5px 14px', fontSize: 11, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(211,166,37,0.4)', background: 'rgba(211,166,37,0.15)', color: 'var(--hp-accent, #D3A625)', cursor: 'pointer' }}>Add Cue</button>
         </div>
       </div>
     </div>
@@ -1136,8 +1931,8 @@ function AddCueGroupPicker({ open, onClose, groups, onAdd }) {
 }
 
 // ─── Groups Table ─────────────────────────────────────────────────────
-const GRP_COLS = '1fr 108px 148px 125px 100px 100px 100px 100px 128px 125px 52px 160px';
 const GRP_HDRS = ['Name','Chapter','Budget / Calc','Prin. Composer','Strike Team','Producer','Representative','Implementer','Composing','Impl.','Cues',''];
+const GRP_COL_DEFAULTS = [240, 108, 148, 125, 100, 100, 100, 100, 128, 125, 52, 160];
 
 function GroupsTable({
   project, allCues, allGroups,
@@ -1146,8 +1941,10 @@ function GroupsTable({
   onOpenGroupDetails, onSendGroupToBoard, boardSentGroupIds,
   selectedGroupId, onSelectGroup,
   onViewCues,
+  onViewUngrouped,
   addKnownName,
 }) {
+  const { gridTemplate: grpGrid, startResizeCol: grpResize, tableMinW: grpMinW } = useColumnWidths('grudge-col-grp-v4', GRP_COL_DEFAULTS);
   const [groupFilter, setGroupFilter] = useState('');
   const [jiraOpen,    setJiraOpen]    = useState(false);
   const [jiraGroupId, setJiraGroupId] = useState(null);
@@ -1157,7 +1954,7 @@ function GroupsTable({
     ? allGroups.filter(g => (g.name||'').toLowerCase().includes(fl) || (g.chapter||'').toLowerCase().includes(fl))
     : allGroups;
 
-  const HDR_CELL = { padding: '4px 8px', fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.055em', color: 'var(--hp-muted, #8B6B5B)', borderRight: '1px solid rgba(212,165,116,0.15)', whiteSpace: 'nowrap' };
+  const HDR_CELL = { padding: '4px 8px', fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.055em', color: 'var(--hp-muted, #8B6B5B)', borderRight: '1px solid rgba(212,165,116,0.15)', whiteSpace: 'nowrap', textAlign: 'center' };
   const CELL     = { padding: '4px 8px', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', borderRight: '1px solid rgba(212,165,116,0.08)', display: 'flex', alignItems: 'center', minHeight: 34 };
 
   const totalActiveCues = allCues.filter(c => !isChildCue(c) && c.composingStatus !== 'Omit').length;
@@ -1181,10 +1978,15 @@ function GroupsTable({
 
       {/* Table scroll area */}
       <div style={{ flex: 1, overflowY: 'auto', overflowX: 'auto' }}>
-        <div style={{ minWidth: 1260 }}>
+        <div style={{ minWidth: grpMinW }}>
           {/* Header row */}
-          <div style={{ display: 'grid', gridTemplateColumns: GRP_COLS, minWidth: 1260, position: 'sticky', top: 0, zIndex: 5, background: 'var(--hp-surface, #FDF6E3)', borderBottom: '2px solid rgba(212,165,116,0.3)' }}>
-            {GRP_HDRS.map(h => <div key={h} style={HDR_CELL}>{h}</div>)}
+          <div style={{ display: 'grid', gridTemplateColumns: grpGrid, minWidth: grpMinW, position: 'sticky', top: 0, zIndex: 5, background: 'var(--hp-card, #FFFBF0)', borderBottom: '2px solid rgba(212,165,116,0.3)', boxShadow: '0 1px 0 rgba(212,165,116,0.2)' }}>
+            {GRP_HDRS.map((h, hi) => (
+              <div key={h || 'act'} style={{ ...HDR_CELL, position: 'relative', paddingRight: 8 }}>
+                <span title={h}>{h}</span>
+                <div onPointerDown={e => grpResize(hi, e)} style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 6, cursor: 'col-resize', zIndex: 6, touchAction: 'none' }} title="Drag to resize column" />
+              </div>
+            ))}
           </div>
 
           {/* Group rows */}
@@ -1202,7 +2004,7 @@ function GroupsTable({
               <div key={group.id}
                 onClick={() => onSelectGroup(group.id)}
                 style={{
-                  display: 'grid', gridTemplateColumns: GRP_COLS, minWidth: 1260,
+                  display: 'grid', gridTemplateColumns: grpGrid, minWidth: grpMinW,
                   background: isSelected ? 'rgba(211,166,37,0.1)' : 'var(--hp-card, #FFFBF0)',
                   borderBottom: '1px solid rgba(212,165,116,0.18)',
                   borderLeft: isSelected ? '3px solid var(--hp-accent, #D3A625)' : '3px solid transparent',
@@ -1232,9 +2034,9 @@ function GroupsTable({
                 {/* Budget / Calc */}
                 <div style={{ ...CELL, fontFamily: 'monospace', gap: 4 }} onClick={e => e.stopPropagation()}>
                   <EditableCell value={group.budgetDuration > 0 ? fmtDur(group.budgetDuration) : ''} onCommit={v => upd('budgetDuration', parseCueDur(v))} placeholder="Budget" mono />
-                  <span style={{ color: 'rgba(120,120,120,0.4)', fontSize: 10 }}>/</span>
+                  <span style={{ color: PL_MUTED_SOFT, fontSize: 10 }}>/</span>
                   <span style={{ color: usesEstimated ? 'rgba(211,166,37,0.85)' : 'var(--hp-text, #3B1010)', fontStyle: usesEstimated ? 'italic' : 'normal', fontSize: 11 }} title={usesEstimated ? 'Uses estimated durations' : ''}>
-                    {calcDur > 0 ? fmtDur(calcDur) : <span style={{ color: 'rgba(120,120,120,0.3)' }}>—</span>}
+                    {calcDur > 0 ? fmtDur(calcDur) : <span style={{ color: PL_MUTED_SOFT }}>—</span>}
                   </span>
                 </div>
 
@@ -1310,6 +2112,39 @@ function GroupsTable({
               No groups match "<strong>{groupFilter}</strong>".
             </div>
           )}
+
+          {/* Ungrouped cues summary row */}
+          {(() => {
+            const ung = allCues.filter(c => !c.groupId && !isChildCue(c) && c.composingStatus !== 'Omit');
+            if (ung.length === 0) return null;
+            return (
+              <div
+                style={{
+                  display: 'grid', gridTemplateColumns: grpGrid, minWidth: grpMinW,
+                  background: 'rgba(120,120,120,0.07)', borderBottom: '1px solid rgba(212,165,116,0.2)', borderTop: '2px solid rgba(212,165,116,0.15)',
+                }}
+              >
+                <div style={{ ...CELL, fontWeight: 700, color: 'var(--hp-muted, #8B6B5B)', fontStyle: 'italic' }} title="Cues not assigned to any group">Ungrouped</div>
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={CELL} />
+                <div style={{ ...CELL, justifyContent: 'center', fontFamily: 'monospace', fontSize: 10 }} title="Active cues with no group">{ung.length}</div>
+                <div style={{ ...CELL, gap: 4, justifyContent: 'flex-end', paddingRight: 8 }}>
+                  {onViewUngrouped && (
+                    <button type="button" onClick={() => onViewUngrouped()} title="Show ungrouped cues on Cues tab"
+                      style={{ padding: '2px 6px', fontSize: 9, fontWeight: 600, borderRadius: 3, border: '1px solid rgba(107,164,255,0.35)', background: 'rgba(107,164,255,0.1)', color: '#6BA4FF', cursor: 'pointer' }}>View Cues →</button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -1319,20 +2154,32 @@ function GroupsTable({
 }
 
 // ─── Cues Table (View 2) ──────────────────────────────────────────────
-const CUE_COLS = '1fr 105px 78px 130px 130px 52px 52px 210px 88px 118px 118px 26px 108px 96px 112px 112px 90px 50px';
-const CUE_HDRS = ['Cue Name','Group','Type','Parent Cue','Child Cue','Est.','Act.','Current Version','Composer','Composing','Impl.','OST','OST Title','Production','Perforce','Wwise','Modified',''];
+const CUE_HDRS = ['Group','Cue ID','Cue Descriptors','Type','Parent Cue','Child Cues','Est.','Act.','Current Version','Composer','Composing','Impl.','OST','OST Title','Production','Wwise','Modified',''];
+const CUE_COL_DEFAULTS = [118, 200, 130, 78, 128, 128, 52, 52, 200, 88, 118, 118, 26, 108, 96, 112, 110, 50];
+
+const BULK_COLS = {
+  3:  { field: 'cueType',              type: 'select', options: ['', ...CUE_TYPES],          label: 'Type' },
+  9:  { field: 'composer',             type: 'text',   datalist: 'ct-known-names',            label: 'Composer' },
+  10: { field: 'composingStatus',      type: 'select', options: COMPOSING_STATUSES,           label: 'Composing' },
+  11: { field: 'implementationStatus', type: 'select', options: IMPL_STATUSES,                label: 'Impl.' },
+  14: { field: 'production',           type: 'select', options: PRODUCTION_TYPES,              label: 'Production' },
+};
 
 function CuesTable({
   project, allCues, allGroups,
   onUpdateCue, onAddCue, onDeleteCue, onSetChildCue,
   onOpenReferences, onOpenReview,
-  workspaceRoot,
+  workspaceRoot, wwisePort,
+  onOpenWwiseBrowser,
   selectedCueId, onSelectCue,
   filter, onFilterChange,
   addKnownName,
 }) {
+  const { gridTemplate: cueGrid, startResizeCol: cueResize, tableMinW: cueMinW } = useColumnWidths('grudge-col-cue-v4', CUE_COL_DEFAULTS);
   const [addGroupOpen,       setAddGroupOpen]       = useState(false);
   const [collapsedParentIds, setCollapsedParentIds] = useState(() => new Set());
+  const [cellSelection,      setCellSelection]      = useState(null);
+  const [bulkValue,          setBulkValue]          = useState('');
 
   const toggleCollapse = (id, e) => {
     e.stopPropagation();
@@ -1362,13 +2209,17 @@ function CuesTable({
   }, [allCues]);
 
   const fl = (filter||'').toLowerCase();
+  const isUngroupedOnly = filter === '!ungrouped';
 
   const filteredAndSorted = useMemo(() => {
     let cues = allCues;
-    if (fl) {
+    if (isUngroupedOnly) {
+      cues = cues.filter(c => !c.groupId);
+    } else if (fl) {
       cues = cues.filter(c => {
         const grpName = (groupById[c.groupId]?.name||'').toLowerCase();
         return (c.name||'').toLowerCase().includes(fl) ||
+               (c.descriptors||'').toLowerCase().includes(fl) ||
                grpName.includes(fl) ||
                (c.cueType||'').toLowerCase().includes(fl) ||
                (c.composer||'').toLowerCase().includes(fl);
@@ -1383,7 +2234,7 @@ function CuesTable({
     });
     children.filter(c => !parents.some(p => p.id === c.parentCueId)).forEach(c => sorted.push(c));
     return sorted;
-  }, [allCues, fl, groupById]);
+  }, [allCues, fl, groupById, isUngroupedOnly]);
 
   // Hide children of collapsed parents
   const visibleCues = filteredAndSorted.filter(cue =>
@@ -1394,9 +2245,10 @@ function CuesTable({
   const parentCandidates = useMemo(() => allCues.filter(c => !c.parentCueId), [allCues]);
 
   const handleAddCue = () => {
-    if (allGroups.length === 0) { alert('Create a group first (Groups tab).'); return; }
+    if (allGroups.length === 0) { onAddCue(''); return; }
+    if (isUngroupedOnly) { onAddCue(''); return; }
     // If filter matches exactly one group, add directly to it
-    if (fl) {
+    if (fl && !isUngroupedOnly) {
       const matched = allGroups.filter(g => (g.name||'').toLowerCase().includes(fl));
       if (matched.length === 1) { onAddCue(matched[0].id); return; }
     }
@@ -1407,7 +2259,57 @@ function CuesTable({
   const totalCues  = allCues.filter(c => !isChildCue(c) && c.composingStatus !== 'Omit').length;
   const shownCues  = filteredAndSorted.filter(c => !isChildCue(c) && c.composingStatus !== 'Omit').length;
 
-  const HDR_CELL = { padding: '4px 6px', fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.055em', color: 'var(--hp-muted, #8B6B5B)', borderRight: '1px solid rgba(212,165,116,0.15)', whiteSpace: 'nowrap' };
+  // ── Row selection ──────────────────────────────────────────────────
+  // Ctrl+Click  = select exactly ONE row (replaces previous selection)
+  // Shift+Click = toggle individual rows into/out of a multi-selection
+  const handleRowMouseDown = useCallback((e, cueId, rowIdx) => {
+    if (!(e.ctrlKey || e.metaKey || e.shiftKey)) {
+      if (cellSelection) setCellSelection(null);
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+
+    const firstCol = Object.keys(BULK_COLS)[0];
+    const defaultBulk = BULK_COLS[firstCol];
+
+    if (e.ctrlKey || e.metaKey) {
+      // Single-item select — always exactly one row
+      setCellSelection(prev => {
+        const col = prev ? prev.colIdx : Number(firstCol);
+        const field = prev ? prev.field : defaultBulk.field;
+        return { colIdx: col, field, cueIds: new Set([cueId]), anchorIdx: rowIdx };
+      });
+    } else if (e.shiftKey) {
+      // Accumulative toggle — add or remove this row
+      setCellSelection(prev => {
+        if (!prev) {
+          return { colIdx: Number(firstCol), field: defaultBulk.field, cueIds: new Set([cueId]), anchorIdx: rowIdx };
+        }
+        const next = new Set(prev.cueIds);
+        if (next.has(cueId)) next.delete(cueId); else next.add(cueId);
+        return { ...prev, cueIds: next };
+      });
+    }
+  }, [cellSelection]);
+
+  const handleBulkApply = useCallback(() => {
+    if (!cellSelection || !bulkValue) return;
+    const { field, cueIds } = cellSelection;
+    cueIds.forEach(id => onUpdateCue(id, { [field]: bulkValue }));
+    setCellSelection(null);
+    setBulkValue('');
+  }, [cellSelection, bulkValue, onUpdateCue]);
+
+  useEffect(() => {
+    const onKey = e => {
+      if (e.key === 'Escape' && cellSelection) { setCellSelection(null); setBulkValue(''); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cellSelection]);
+
+  const HDR_CELL = { padding: '4px 6px', fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.055em', color: 'var(--hp-muted, #8B6B5B)', borderRight: '1px solid rgba(212,165,116,0.15)', whiteSpace: 'nowrap', textAlign: 'center' };
   const CELL     = { padding: '3px 6px', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', borderRight: '1px solid rgba(212,165,116,0.08)', display: 'flex', alignItems: 'center', minHeight: 30 };
 
   return (
@@ -1428,16 +2330,63 @@ function CuesTable({
       </div>
 
       {/* Table */}
-      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'auto' }}>
-        <div style={{ minWidth: 1730 }}>
-          {/* Header row */}
-          <div style={{ display: 'grid', gridTemplateColumns: CUE_COLS, minWidth: 1730, position: 'sticky', top: 0, zIndex: 5, background: 'var(--hp-surface, #FDF6E3)', borderBottom: '2px solid rgba(212,165,116,0.3)' }}>
-            {CUE_HDRS.map(h => <div key={h} style={HDR_CELL}>{h}</div>)}
-          </div>
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        {/* Header row — fixed outside scroll area so it never moves */}
+        <div style={{ display: 'grid', gridTemplateColumns: cueGrid, minWidth: cueMinW, flexShrink: 0, zIndex: 8, background: 'var(--hp-card, #FFFBF0)', borderBottom: '2px solid rgba(212,165,116,0.3)', boxShadow: '0 2px 4px rgba(0,0,0,0.08)' }}>
+          {CUE_HDRS.map((h, hi) => (
+            <div key={h || 'cue-act'} style={{ ...HDR_CELL, position: 'relative', paddingRight: 8 }}>
+              <span title={h}>{h}</span>
+              <div onPointerDown={e => cueResize(hi, e)} style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 6, cursor: 'col-resize', zIndex: 6, touchAction: 'none' }} title="Drag to resize column" />
+            </div>
+          ))}
+        </div>
+        {/* Scrollable body */}
+        <div style={{ flex: 1, overflowY: 'auto', overflowX: 'auto' }}>
+        <div style={{ minWidth: cueMinW }}>
+
+          {/* Bulk-edit bar — sticks at top of scroll area */}
+          {cellSelection && cellSelection.cueIds.size > 0 && (() => {
+            const bulk = BULK_COLS[cellSelection.colIdx];
+            return (
+              <div style={{ position: 'sticky', top: 0, zIndex: 7, display: 'flex', alignItems: 'center', gap: 10, padding: '5px 14px', background: 'linear-gradient(135deg, rgba(107,164,255,0.22), rgba(107,164,255,0.12))', borderBottom: '2px solid rgba(107,164,255,0.35)', backdropFilter: 'blur(8px)' }}>
+                <span style={{ fontSize: 11, fontWeight: 700, color: '#6BA4FF' }}>
+                  {cellSelection.cueIds.size} row{cellSelection.cueIds.size !== 1 ? 's' : ''} selected
+                </span>
+                <span style={{ fontSize: 10, color: 'var(--hp-muted, #8B6B5B)' }}>Field:</span>
+                <select value={cellSelection.colIdx}
+                  onChange={e => { const ci = Number(e.target.value); setCellSelection(prev => ({ ...prev, colIdx: ci, field: BULK_COLS[ci].field })); setBulkValue(''); }}
+                  style={{ ...INP, width: 120, fontSize: 11, padding: '2px 6px', fontWeight: 600 }}>
+                  {Object.entries(BULK_COLS).map(([ci, b]) => <option key={ci} value={ci}>{b.label}</option>)}
+                </select>
+                <span style={{ fontSize: 10, color: 'var(--hp-muted, #8B6B5B)' }}>=</span>
+                {bulk.type === 'select' ? (
+                  <select value={bulkValue} onChange={e => setBulkValue(e.target.value)}
+                    style={{ ...INP, width: 150, fontSize: 11, padding: '2px 6px' }}>
+                    <option value="">— Pick value —</option>
+                    {bulk.options.filter(Boolean).map(o => <option key={o} value={o}>{o}</option>)}
+                  </select>
+                ) : (
+                  <input type="text" value={bulkValue} onChange={e => setBulkValue(e.target.value)}
+                    list={bulk.datalist || undefined} placeholder="Enter value…"
+                    style={{ ...INP, width: 150, fontSize: 11, padding: '2px 6px' }} />
+                )}
+                <button onClick={handleBulkApply} disabled={!bulkValue}
+                  style={{ fontSize: 10, fontWeight: 700, padding: '3px 12px', borderRadius: 4, border: '1px solid rgba(107,164,255,0.4)', background: bulkValue ? 'rgba(107,164,255,0.2)' : 'transparent', color: bulkValue ? '#6BA4FF' : 'var(--hp-muted, #8B6B5B)', cursor: bulkValue ? 'pointer' : 'default', opacity: bulkValue ? 1 : 0.5 }}>
+                  Apply to {cellSelection.cueIds.size}
+                </button>
+                <button onClick={() => { setCellSelection(null); setBulkValue(''); }}
+                  style={{ fontSize: 10, padding: '3px 10px', borderRadius: 4, border: '1px solid rgba(212,165,116,0.3)', background: 'rgba(212,165,116,0.08)', color: 'var(--hp-muted, #8B6B5B)', cursor: 'pointer' }}>
+                  Clear
+                </button>
+                <span style={{ fontSize: 9, color: 'var(--hp-muted, #8B6B5B)', marginLeft: 'auto' }}>Esc to clear · Shift+Click to add/remove rows</span>
+              </div>
+            );
+          })()}
 
           {/* Cue rows */}
-          {visibleCues.map(cue => {
+          {visibleCues.map((cue, rowIdx) => {
             const isSel      = selectedCueId === cue.id;
+            const isBulkRow  = cellSelection && cellSelection.cueIds.has(cue.id);
             const isChild    = isChildCue(cue);
             const hasChildren = !isChild && (childrenByParentId[cue.id]?.length > 0);
             const isCollapsed = hasChildren && collapsedParentIds.has(cue.id);
@@ -1460,43 +2409,57 @@ function CuesTable({
 
             return (
               <div key={cue.id}
+                onMouseDownCapture={e => handleRowMouseDown(e, cue.id, rowIdx)}
+                onClickCapture={e => { if (e.ctrlKey || e.metaKey || e.shiftKey) { e.preventDefault(); e.stopPropagation(); } }}
                 onClick={() => onSelectCue(isSel ? null : cue.id)}
                 style={{
-                  display: 'grid', gridTemplateColumns: CUE_COLS, minWidth: 1730,
-                  background: isSel ? 'rgba(211,166,37,0.1)' : isChild ? 'rgba(107,164,255,0.025)' : 'transparent',
-                  borderBottom: '1px solid rgba(212,165,116,0.1)',
-                  borderLeft: isSel ? '3px solid var(--hp-accent, #D3A625)' : isChild ? '3px solid rgba(107,164,255,0.3)' : '3px solid transparent',
+                  display: 'grid', gridTemplateColumns: cueGrid, minWidth: cueMinW,
+                  background: isBulkRow ? 'rgba(107,164,255,0.18)' : isSel ? 'rgba(211,166,37,0.1)' : isChild ? 'rgba(107,164,255,0.025)' : 'transparent',
+                  borderBottom: isBulkRow ? '1px solid rgba(107,164,255,0.25)' : '1px solid rgba(212,165,116,0.1)',
+                  borderLeft: isBulkRow ? '4px solid #6BA4FF' : isSel ? '3px solid var(--hp-accent, #D3A625)' : isChild ? '3px solid rgba(107,164,255,0.3)' : '3px solid transparent',
+                  boxShadow: isBulkRow ? 'inset 0 0 0 1px rgba(107,164,255,0.3)' : 'none',
                   cursor: 'pointer',
                   opacity: cue.composingStatus === 'Omit' ? 0.42 : 1,
                 }}
-                onMouseEnter={e => { if (!isSel) e.currentTarget.style.background = isChild ? 'rgba(107,164,255,0.055)' : 'rgba(211,166,37,0.05)'; }}
-                onMouseLeave={e => { if (!isSel) e.currentTarget.style.background = isChild ? 'rgba(107,164,255,0.025)' : 'transparent'; }}>
+                onMouseEnter={e => { if (!isSel && !isBulkRow) e.currentTarget.style.background = isChild ? 'rgba(107,164,255,0.055)' : 'rgba(211,166,37,0.05)'; }}
+                onMouseLeave={e => { if (!isSel && !isBulkRow) e.currentTarget.style.background = isChild ? 'rgba(107,164,255,0.025)' : 'transparent'; }}>
 
-                {/* Cue Name */}
+                {/* Group */}
+                <div style={CELL} onClick={e => e.stopPropagation()} title={group?.name || 'No group'}>
+                  <EditableCell
+                    value={group?.name || ''}
+                    onCommit={v => {
+                      const name = String(v || '').trim();
+                      if (!name) { updC('groupId', ''); return; }
+                      const g = allGroups.find(x => (x.name || 'Unnamed') === name);
+                      if (g) updC('groupId', g.id);
+                    }}
+                    type="select"
+                    options={['', ...allGroups.map(g => g.name || 'Unnamed')]}
+                    placeholder="— No group —"
+                  />
+                </div>
+
+                {/* Cue ID + expand */}
                 <div style={{ ...CELL, gap: 3 }} onClick={e => e.stopPropagation()}>
-                  {/* Expand/collapse toggle for parent cues that have children */}
                   {hasChildren && (
                     <button onClick={e => toggleCollapse(cue.id, e)} title={isCollapsed ? `Expand ${childCount} child cue${childCount !== 1 ? 's' : ''}` : 'Collapse child cues'}
                       style={{ width: 14, height: 14, fontSize: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'none', border: 'none', cursor: 'pointer', color: '#6BA4FF', flexShrink: 0, padding: 0, opacity: 0.8 }}>
                       {isCollapsed ? '▶' : '▼'}
                     </button>
                   )}
-                  {/* Child cue indent */}
                   {isChild && <span style={{ fontSize: 9, color: '#6BA4FF', opacity: 0.7, flexShrink: 0, marginLeft: 4 }}>↳</span>}
-                  {/* Collapsed count badge */}
                   {isCollapsed && (
                     <span style={{ fontSize: 9, color: '#6BA4FF', background: 'rgba(107,164,255,0.15)', border: '1px solid rgba(107,164,255,0.3)', borderRadius: 3, padding: '0 4px', flexShrink: 0, whiteSpace: 'nowrap' }}>
                       +{childCount}
                     </span>
                   )}
-                  <EditableCell value={cue.name} onCommit={v => updC('name', v)} placeholder="Cue name" />
+                  <EditableCell value={cue.name} onCommit={v => updC('name', v)} placeholder="Cue ID" />
                 </div>
 
-                {/* Group */}
-                <div style={CELL}>
-                  <span style={{ fontSize: 10, color: 'var(--hp-accent, #D3A625)', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={group?.name||''}>
-                    {group?.name || <span style={{ color: 'rgba(120,120,120,0.35)', fontStyle: 'italic' }}>—</span>}
-                  </span>
+                {/* Cue Descriptors */}
+                <div style={CELL} onClick={e => e.stopPropagation()} title={cue.descriptors || ''}>
+                  <EditableCell value={cue.descriptors || ''} onCommit={v => updC('descriptors', v)} placeholder="Brief note…" />
                 </div>
 
                 {/* Type */}
@@ -1508,43 +2471,42 @@ function CuesTable({
                 <div style={CELL} onClick={e => e.stopPropagation()}>
                   {isChild ? (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 3, overflow: 'hidden', flex: 1 }}>
-                      <span style={{ fontSize: 10, color: '#6BA4FF', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={parent?.name||''}>{parent?.name||'—'}</span>
-                      <button onClick={e => { e.stopPropagation(); updC('parentCueId',''); }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 9, color: '#E07070', padding: '0 2px', flexShrink: 0 }} title="Detach from parent (makes this an original cue)">✕</button>
+                      <span style={{ fontSize: 10, color: '#6BA4FF', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }} title={parent?.name || parent?.id || ''}>{parent?.name || parent?.id || '—'}</span>
+                      <button onClick={e => { e.stopPropagation(); updC('parentCueId', ''); }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 9, color: '#E07070', padding: '0 2px', flexShrink: 0 }} title="Detach from parent">✕</button>
                     </div>
                   ) : (
-                    <FixedSelect
-                      value={parentCandidates.find(c => c.id === cue.parentCueId)?.name || (cue.parentCueId ? cue.parentCueId : '')}
-                      options={['', ...parentCandidates.filter(c => c.id !== cue.id).map(c => c.name || c.id)]}
-                      onChange={v => { const c = parentCandidates.find(x => (x.name||x.id) === v); setParent(c ? c.id : ''); }}
-                      placeholder="— Original (no parent) —"
+                    <ParentCueTypeahead
+                      parentId={cue.parentCueId || ''}
+                      nameHint={cue.parentCueId ? (allCues.find(c => c.id === cue.parentCueId)?.name || '') : ''}
+                      parentCandidates={parentCandidates.filter(c => c.id !== cue.id)}
+                      currentCueId={cue.id}
+                      onCommitParentId={pid => setParent(pid)}
+                      disabled={false}
                     />
                   )}
                 </div>
 
-                {/* Child Cue — bidirectional: setting a child here sets its parentCueId to this cue */}
-                <div style={CELL} onClick={e => e.stopPropagation()}>
+                {/* Child Cues — pills + add */}
+                <div style={{ ...CELL, flexWrap: 'wrap', overflow: 'visible' }} onClick={e => e.stopPropagation()}>
                   {isChild ? (
-                    <span style={{ fontSize: 9, color: 'rgba(120,120,120,0.3)', fontStyle: 'italic' }}>—</span>
+                    <span style={{ fontSize: 9, color: PL_MUTED_SOFT, fontStyle: 'italic' }}>—</span>
                   ) : (() => {
                     const myChildren = childrenByParentId[cue.id] || [];
-                    const childVal   = myChildren.length === 1 ? myChildren[0].id : '';
-                    // Cues eligible to become a child: no parent yet, or already my child
-                    const childOpts  = allCues.filter(c => c.id !== cue.id && (!c.parentCueId || c.parentCueId === cue.id));
-                    if (myChildren.length > 1) {
-                      return (
-                        <span style={{ fontSize: 9, color: '#6BA4FF', background: 'rgba(107,164,255,0.12)', border: '1px solid rgba(107,164,255,0.3)', borderRadius: 3, padding: '1px 5px', whiteSpace: 'nowrap' }}
-                          title={myChildren.map(c => c.name||c.id).join(', ')}>
-                          {myChildren.length} children
-                        </span>
-                      );
-                    }
+                    const childOpts = allCues.filter(c => c.id !== cue.id && (!c.parentCueId || c.parentCueId === cue.id));
+                    const avail = childOpts.filter(c => !myChildren.some(m => m.id === c.id));
                     return (
-                      <FixedSelect
-                        value={childOpts.find(c => c.id === childVal)?.name || (childVal ? childVal : '')}
-                        options={['', ...childOpts.map(c => c.name || c.id)]}
-                        onChange={v => { const c = childOpts.find(x => (x.name||x.id) === v); onSetChildCue && onSetChildCue(cue.id, c ? c.id : ''); }}
-                        placeholder="— None —"
-                      />
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, width: '100%' }}>
+                        {myChildren.map(ch => (
+                          <span key={ch.id} title={ch.name || ch.id} style={{ fontSize: 9, color: '#6BA4FF', background: 'rgba(107,164,255,0.12)', border: '1px solid rgba(107,164,255,0.3)', borderRadius: 3, padding: '1px 5px', display: 'inline-flex', alignItems: 'center', gap: 3, maxWidth: '100%' }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.name || ch.id}</span>
+                            <button type="button" onClick={e => { e.stopPropagation(); onUpdateCue(ch.id, { parentCueId: '' }); }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 8, color: '#E07070', padding: 0 }} title="Detach child">✕</button>
+                          </span>
+                        ))}
+                        <ChildCueTypeahead
+                          candidates={avail}
+                          onCommitChild={childId => { if (childId && onSetChildCue) onSetChildCue(cue.id, childId); }}
+                        />
+                      </div>
                     );
                   })()}
                 </div>
@@ -1555,24 +2517,24 @@ function CuesTable({
                 </div>
 
                 {/* Act. */}
-                <div style={{ ...CELL, fontFamily: 'monospace', color: effAct > 0 ? 'var(--hp-text, #3B1010)' : 'rgba(120,120,120,0.3)' }}>
+                <div style={{ ...CELL, fontFamily: 'monospace', color: effAct > 0 ? 'var(--hp-text, #3B1010)' : PL_MUTED_SOFT }} title={effAct > 0 ? fmtDur(effAct) : 'No duration'}>
                   {effAct > 0 ? fmtDur(effAct) : '—'}
                 </div>
 
-                {/* Current Version — filename + play + attach */}
+                {/* Current Version — filename opens Explorer; play separate */}
                 <div style={{ ...CELL, gap: 4, overflow: 'visible' }} onClick={e => e.stopPropagation()}>
                   {previewPath ? (
                     <>
                       <span
-                        onClick={e => { e.stopPropagation(); openPath(previewPath); }}
-                        title={previewPath}
+                        onClick={e => { e.stopPropagation(); openFileLocation(previewPath); }}
+                        title={'Show in Explorer: ' + previewPath}
                         style={{ fontSize: 9, fontFamily: 'monospace', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#6BA4FF', cursor: 'pointer', textDecoration: 'underline dotted' }}>
                         {fileNameFromPath(previewPath)}
                       </span>
                       <MiniPlayer filePath={previewPath} workspaceRoot={workspaceRoot} />
                     </>
                   ) : (
-                    <span style={{ fontSize: 9, color: 'rgba(120,120,120,0.35)', fontStyle: 'italic', flex: 1 }}>No audio</span>
+                    <span style={{ fontSize: 9, color: PL_MUTED_SOFT, fontStyle: 'italic', flex: 1 }} title="No media on current version">No audio</span>
                   )}
                   {!isChild && (
                     <button
@@ -1629,8 +2591,8 @@ function CuesTable({
 
                 {/* OST Title */}
                 <div style={{ ...CELL, background: ostWarn ? 'rgba(211,166,37,0.1)' : 'transparent' }} onClick={e => e.stopPropagation()}>
-                  {ostWarn && <span style={{ fontSize: 9, color: '#D3A625', fontWeight: 900, marginRight: 3, flexShrink: 0 }} title="OST title required">⚠</span>}
-                  <EditableCell value={cue.ostTitle} onCommit={v => updC('ostTitle', v)} placeholder={cue.ostIncluded ? 'Required!' : '—'} disabled={isChild || !cue.ostIncluded} />
+                  {ostWarn && <span style={{ fontSize: 9, color: '#D3A625', fontWeight: 900, marginRight: 3, flexShrink: 0 }} title="OST title required when OST is checked">⚠</span>}
+                  <EditableCell value={cue.ostTitle} onCommit={v => updC('ostTitle', v)} placeholder={cue.ostIncluded ? 'Required!' : '—'} disabled={isChild} />
                 </div>
 
                 {/* Production */}
@@ -1638,30 +2600,27 @@ function CuesTable({
                   <EditableCell value={cue.production} onCommit={v => updC('production', v)} type="select" options={PRODUCTION_TYPES} placeholder="—" disabled={isChild} />
                 </div>
 
-                {/* Perforce */}
-                <div style={CELL} onClick={e => e.stopPropagation()}>
-                  {cue.perforceLocation ? (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 3, overflow: 'hidden', flex: 1 }}>
-                      <button onClick={e => { e.stopPropagation(); openInP4(cue.perforceLocation); }}
-                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6BA4FF', fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'monospace', padding: 0, flex: 1, textAlign: 'left' }} title={cue.perforceLocation}>
-                        {fileNameFromPath(cue.perforceLocation)||cue.perforceLocation}
-                      </button>
-                      <button onClick={e => { e.stopPropagation(); updC('perforceLocation',''); }} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: 9, color: '#E07070', padding: 0, flexShrink: 0 }}>✕</button>
-                    </div>
-                  ) : (
-                    <EditableCell value={cue.perforceLocation} onCommit={v => updC('perforceLocation', v)} placeholder="Set path…" mono />
-                  )}
-                </div>
-
-                {/* Wwise */}
+                {/* Wwise — WAAPI linked or browse */}
                 <div style={CELL} onClick={e => e.stopPropagation()}>
                   {cue.wwiseLocation ? (
-                    <button onClick={e => { e.stopPropagation(); openPath(cue.wwiseLocation); }} title={cue.wwiseLocation}
-                      style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#6BA4FF', fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'monospace', padding: 0, width: '100%', textAlign: 'left' }}>
-                      {cue.wwiseLocation}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 3, width: '100%', minWidth: 0 }}>
+                      <button type="button" title={'Navigate Wwise to: ' + cue.wwiseLocation} onClick={async e => {
+                        e.stopPropagation();
+                        if (cue.wwiseObjectId) {
+                          const ok = await wwiseNavigateTo(cue.wwiseObjectId, wwisePort);
+                          if (!ok) openWwiseLocation(cue.wwiseLocation, workspaceRoot);
+                        } else { openWwiseLocation(cue.wwiseLocation, workspaceRoot); }
+                      }} style={{ flex: 1, minWidth: 0, background: 'none', border: 'none', cursor: 'pointer', color: '#4ade80', fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'monospace', textAlign: 'left', padding: 0 }}>
+                        {(cue.wwiseLocation || '').split('\\').pop() || cue.wwiseLocation}
+                      </button>
+                      <button type="button" onClick={e => { e.stopPropagation(); onOpenWwiseBrowser && onOpenWwiseBrowser(cue.id); }} title="Re-link Wwise object"
+                        style={{ flexShrink: 0, fontSize: 10, padding: '1px 4px', borderRadius: 3, border: '1px solid rgba(211,166,37,0.35)', background: 'rgba(211,166,37,0.08)', color: 'var(--hp-accent, #D3A625)', cursor: 'pointer' }}>{'\u270E'}</button>
+                      <button type="button" onClick={e => { e.stopPropagation(); updC('wwiseLocation', ''); updC('wwiseObjectId', ''); }} title="Unlink Wwise"
+                        style={{ flexShrink: 0, fontSize: 9, padding: '1px 3px', borderRadius: 3, border: '1px solid rgba(180,60,60,0.25)', background: 'rgba(180,60,60,0.06)', color: '#E07070', cursor: 'pointer' }}>{'\u2715'}</button>
+                    </div>
                   ) : (
-                    <EditableCell value={cue.wwiseLocation} onCommit={v => updC('wwiseLocation', v)} placeholder="Set path…" mono />
+                    <button type="button" onClick={e => { e.stopPropagation(); onOpenWwiseBrowser && onOpenWwiseBrowser(cue.id); }}
+                      style={{ fontSize: 9, fontWeight: 600, padding: '2px 8px', borderRadius: 3, border: '1px solid rgba(74,222,138,0.35)', background: 'rgba(74,222,138,0.08)', color: '#4ade80', cursor: 'pointer' }} title="Link Wwise object via WAAPI">Link…</button>
                   )}
                 </div>
 
@@ -1670,9 +2629,9 @@ function CuesTable({
                   {ts ? (
                     <>
                       <span style={{ fontSize: 9, color: 'var(--hp-muted, #8B6B5B)', whiteSpace: 'nowrap' }} title={cue.lastModifiedAt}>{ts}</span>
-                      {cue.lastModifiedBy && <span style={{ fontSize: 9, color: 'rgba(120,120,120,0.45)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>{cue.lastModifiedBy}</span>}
+                      {cue.lastModifiedBy && <span style={{ fontSize: 9, color: PL_MUTED_SOFT, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }} title={cue.lastModifiedBy}>{cue.lastModifiedBy}</span>}
                     </>
-                  ) : <span style={{ color: 'rgba(120,120,120,0.3)', fontSize: 9 }}>—</span>}
+                  ) : <span style={{ color: PL_MUTED_SOFT, fontSize: 9 }}>—</span>}
                 </div>
 
                 {/* Actions */}
@@ -1699,6 +2658,7 @@ function CuesTable({
             </div>
           )}
         </div>
+      </div>
       </div>
 
       <AddCueGroupPicker open={addGroupOpen} onClose={() => setAddGroupOpen(false)} groups={allGroups} onAdd={onAddCue} />
@@ -1760,7 +2720,13 @@ async function extractWavDurationFromFileObj(file) {
 
 // ─── Shared media-load helper ────────────────────────────────────────
 async function loadLocalMediaBlob(path, urlRef, setMediaData, setMediaLoading) {
-  if (!path || !isPreviewableMedia(path)) return;
+  if (!path) return;
+  if (path.startsWith('data:')) {
+    const mType = path.startsWith('data:video') ? 'video' : 'audio';
+    setMediaData({ type: mType, url: path, name: '' });
+    return;
+  }
+  if (!isPreviewableMedia(path)) return;
   if (urlRef.current) { URL.revokeObjectURL(urlRef.current); urlRef.current = null; }
   setMediaData(null); setMediaLoading(true);
   try {
@@ -1786,6 +2752,12 @@ function resolveRefMedia(ref) {
     if (DIRECT_VIDEO_EXTS.test(ref.address)) return { type: 'video', url: ref.address };
     if (DIRECT_AUDIO_EXTS.test(ref.address)) return { type: 'audio', url: ref.address };
     return { type: 'url', url: ref.address };
+  }
+  if (ref.address?.startsWith('data:')) {
+    const mType = mediaTypeFromName(ref.title || ref.address);
+    if (mType === 'mp4') return { type: 'video', url: ref.address, name: ref.title };
+    if (mType === 'mp3' || mType === 'wav') return { type: 'audio', url: ref.address, name: ref.title };
+    return null;
   }
   return ref.address ? 'local' : null;
 }
@@ -1830,18 +2802,61 @@ function ReferencesOverlay({ title, subtitle, references, notes, onClose, onUpda
 
   const delRef = id => { onUpdateRefs((references||[]).filter(r => r.id !== id)); if (selectedId === id) { setSelectedId(null); setMediaData(null); } };
   const updRefNotes = (id, n) => onUpdateRefs((references||[]).map(r => r.id === id ? { ...r, notes: n } : r));
+
+  const addReferencesFromPaths = paths => {
+    if (CT_DEBUG) console.log('[CT:addReferencesFromPaths]', paths?.length, 'paths:', paths);
+    if (!paths?.length) return;
+    const additions = paths.map(p => defaultReference({ type: 'file', title: fileNameFromPath(p) || 'File', address: p, notes: '' }));
+    const next = [...(references || []), ...additions];
+    const last = additions[additions.length - 1];
+    onUpdateRefs(next);
+    setSelectedId(last.id);
+    const resolved = resolveRefMedia(last);
+    if (!resolved) { setMediaData(null); return; }
+    if (resolved === 'local') { loadLocalMediaBlob(last.address, urlRef, setMediaData, setMediaLoading); return; }
+    if (!isPreviewableMedia(last.address || '') && last.type === 'file') { setMediaData({ type: 'other', path: last.address }); return; }
+    setMediaData(resolved);
+  };
+
+  // ── Drag-and-drop via Tauri native events (group-level references) ──
+  const [dragOverGroup, setDragOverGroup] = useState(false);
+  useEffect(() => {
+    const onHover = () => setDragOverGroup(true);
+    const onCancel = () => setDragOverGroup(false);
+    const onDrop = (e) => {
+      setDragOverGroup(false);
+      const { paths } = e.detail || {};
+      if (CT_DEBUG) console.log('[CT:DnD] group refs tauri-drop', paths?.length, 'paths:', paths);
+      if (paths?.length) addReferencesFromPaths(paths);
+    };
+    document.addEventListener('tauri-file-drop-hover', onHover);
+    document.addEventListener('tauri-file-drop-cancel', onCancel);
+    document.addEventListener('tauri-file-drop', onDrop);
+    if (CT_DEBUG) console.log('[CT:DnD] Group refs Tauri listeners registered');
+    return () => {
+      document.removeEventListener('tauri-file-drop-hover', onHover);
+      document.removeEventListener('tauri-file-drop-cancel', onCancel);
+      document.removeEventListener('tauri-file-drop', onDrop);
+    };
+  }, [references]);
+  const DZ_ACTIVE_G = { borderColor: 'rgba(107,164,255,0.7)', background: 'rgba(107,164,255,0.08)', boxShadow: '0 0 12px rgba(107,164,255,0.25) inset' };
+
   const TYPE_ICON = { file: '📄', url: '🔗', text: '📝' };
   const MUTED = 'var(--hp-muted, #8B6B5B)'; const BORDER = '1px solid var(--hp-border, #D4A574)';
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 250, display: 'flex', flexDirection: 'column', background: 'var(--hp-surface, #FDF6E3)', color: 'var(--hp-text, #3B1010)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 16px', borderBottom: BORDER, flexShrink: 0, background: 'var(--hp-card, #FFFBF0)' }}>
-        <span style={{ fontFamily: 'Cinzel, serif', fontWeight: 700, fontSize: 14, color: 'var(--hp-accent, #D3A625)' }}>References</span>
-        <span style={{ fontSize: 13, fontWeight: 600 }}>{title}</span>
-        {subtitle && <span style={{ fontSize: 11, color: MUTED }}>· {subtitle}</span>}
-        <div style={{ flex: 1 }} />
-        <span style={{ fontSize: 10, color: MUTED }}>Esc to close</span>
-        <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 18, cursor: 'pointer', color: MUTED, lineHeight: 1 }}>✕</button>
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', alignItems: 'center', gap: 10, padding: '7px 16px', borderBottom: BORDER, flexShrink: 0, background: 'var(--hp-card, #FFFBF0)' }}>
+        <div style={{ minWidth: 0 }} />
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'baseline', gap: '6px 10px', textAlign: 'center', minWidth: 0, maxWidth: 'min(92vw, 720px)' }}>
+          <span style={{ fontFamily: 'Cinzel, serif', fontWeight: 700, fontSize: 14, color: 'var(--hp-accent, #D3A625)' }}>References</span>
+          <span style={{ fontSize: 13, fontWeight: 600 }}>{title}</span>
+          {subtitle && <span style={{ fontSize: 11, color: MUTED }}>· {subtitle}</span>}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <span style={{ fontSize: 10, color: MUTED }}>Esc to close</span>
+          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 18, cursor: 'pointer', color: MUTED, lineHeight: 1 }}>✕</button>
+        </div>
       </div>
 
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, position: 'relative' }}>
@@ -1860,18 +2875,21 @@ function ReferencesOverlay({ title, subtitle, references, notes, onClose, onUpda
 
         {/* Bottom: list + details — fixed ~42% */}
         <div style={{ height: '42%', flexShrink: 0, display: 'flex', borderTop: BORDER, minHeight: 160 }}>
-          {/* Left: Reference Materials list */}
-          <div style={{ width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: BORDER, background: 'var(--hp-card, #FFFBF0)' }}>
+          {/* Left: Reference Materials — Tauri native drag-drop + browse */}
+          <div
+            style={{ width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: BORDER, background: 'var(--hp-card, #FFFBF0)', boxSizing: 'border-box', border: '2px dashed rgba(107,164,255,0.28)', borderRadius: 4, transition: 'border-color 0.15s, background 0.15s, box-shadow 0.15s', ...(dragOverGroup ? DZ_ACTIVE_G : {}) }}
+          >
             <div style={{ padding: '5px 12px', fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.08em', color: MUTED, borderBottom: '1px solid rgba(212,165,116,0.2)' }}>Reference Materials</div>
+            <button type="button" onClick={async () => { if (CT_DEBUG) console.log('[CT:UI] "Browse files…" (refs) clicked'); const paths = await browseAnyFilesMultiple(); if (CT_DEBUG) console.log('[CT:UI] refs browse returned', paths.length, 'paths'); addReferencesFromPaths(paths); }} style={{ margin: '6px 10px', padding: '6px 8px', fontSize: 10, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(107,164,255,0.4)', background: 'rgba(107,164,255,0.08)', color: '#6BA4FF', cursor: 'pointer' }}>Browse files…</button>
             <div style={{ flex: 1, overflowY: 'auto' }}>
-              {!(references||[]).length && <div style={{ padding: '14px 12px', fontSize: 11, fontStyle: 'italic', color: MUTED }}>No references yet.</div>}
+              {!(references||[]).length && <div style={{ padding: '8px 12px 14px', fontSize: 11, fontStyle: 'italic', color: MUTED }}>Drop files here or use Browse.</div>}
               {(references||[]).map(ref => (
                 <div key={ref.id} onClick={() => selectRef(ref.id)}
                   style={{ padding: '6px 12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid rgba(212,165,116,0.08)', background: selectedId === ref.id ? 'rgba(211,166,37,0.1)' : 'transparent' }}
                   onMouseEnter={e => { if (selectedId !== ref.id) e.currentTarget.style.background = 'rgba(211,166,37,0.04)'; }}
                   onMouseLeave={e => { if (selectedId !== ref.id) e.currentTarget.style.background = 'transparent'; }}>
                   <span style={{ fontSize: 11, flexShrink: 0 }}>{TYPE_ICON[ref.type]||'📄'}</span>
-                  <span style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ref.title || fileNameFromPath(ref.address) || 'Untitled'}</span>
+                  <span title={ref.title || fileNameFromPath(ref.address) || ''} style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ref.title || fileNameFromPath(ref.address) || 'Untitled'}</span>
                   <button onClick={e => { e.stopPropagation(); delRef(ref.id); }} style={{ background: 'none', border: 'none', fontSize: 10, cursor: 'pointer', color: '#E07070', opacity: 0.55, padding: 0, flexShrink: 0 }}>✕</button>
                 </div>
               ))}
@@ -1960,9 +2978,7 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
   const [selectedVid,   setSelectedVid]  = useState(cue.currentVersionId || (cue.versions||[])[0]?.id || null);
   const [selectedRevId, setSelectedRevId] = useState(null);
   // Variants tab
-  const [variantsDragging,  setVariantsDragging]  = useState(false);
   const [collapsedSegs,     setCollapsedSegs]     = useState(new Set());
-  const variantFileInputRef = useRef(null);
 
   useEffect(() => { const h = e => { if (e.key === 'Escape') onClose(); }; window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h); }, [onClose]);
   useEffect(() => () => { if (urlRef.current) URL.revokeObjectURL(urlRef.current); }, []);
@@ -2000,6 +3016,19 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
     setSelectedVid(v.id);
   };
 
+  const deleteVersionById = vid => {
+    const list = cue.versions || [];
+    if (list.length <= 1) { alert('Cannot delete the only version. Add another version first.'); return; }
+    const v = list.find(x => x.id === vid);
+    const heavy = ((v?.media?.length || 0) + (v?.variants?.length || 0) + (v?.reviews?.length || 0)) > 0;
+    if (heavy && !confirm('Delete version "' + (v?.label || '') + '" and all media / variants / reviews for it?')) return;
+    const vers = list.filter(x => x.id !== vid);
+    let nextCur = cue.currentVersionId;
+    if (nextCur === vid) nextCur = vers[0]?.id || '';
+    if (selectedVid === vid) setSelectedVid(vers[0]?.id || null);
+    onUpdateCue(cue.id, { versions: vers, currentVersionId: nextCur || vers[0]?.id || '' });
+  };
+
   const addVersionMedia = async vid => {
     const fp = await browseMediaFile(); if (!fp) return;
     const dur = fp.toLowerCase().endsWith('.wav') ? await getWavDuration(fp) : 0;
@@ -2012,6 +3041,19 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
   };
 
   const removeVersionMedia = (vid, mid) => onUpdateCue(cue.id, { versions: (cue.versions||[]).map(v => v.id === vid ? { ...v, media: (v.media||[]).filter(m => m.id !== mid) } : v) });
+
+  const ingestMediaPathOntoVersion = async (vid, fp) => {
+    if (CT_DEBUG) console.log('[CT:ingestMediaPathOntoVersion] vid:', vid, 'fp:', fp);
+    if (!fp || !vid) return;
+    const dur = fp.toLowerCase().endsWith('.wav') ? await getWavDuration(fp) : 0;
+    const ext = fp.split('.').pop().toLowerCase();
+    const m = { id: uid(), type: ['mp4', 'mp3', 'wav'].includes(ext) ? ext : 'other', path: fp, name: fileNameFromPath(fp) };
+    const v = (cue.versions || []).find(x => x.id === vid);
+    if (!v) return;
+    const upd = { ...v, media: [...(v.media || []), m] };
+    if (dur > 0 && !v.actualDuration) upd.actualDuration = dur;
+    onUpdateCue(cue.id, { versions: (cue.versions || []).map(ver => ver.id === vid ? upd : ver) });
+  };
 
   const addReview = () => {
     if (!selectedVersion) return;
@@ -2040,24 +3082,82 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
   const delRef = id => { onUpdateRefs((references||[]).filter(r => r.id !== id)); if (selectedRefId === id) { setSelectedRefId(null); clearMedia(); } };
   const updRefNotes = (id, n) => onUpdateRefs((references||[]).map(r => r.id === id ? { ...r, notes: n } : r));
 
-  const processVariantFiles = async (files) => {
-    if (!selectedVid) return;
+  const addCueReferencesFromPaths = paths => {
+    if (!paths?.length) return;
+    const additions = paths.map(p => defaultReference({ type: 'file', title: fileNameFromPath(p) || 'File', address: p, notes: '' }));
+    const next = [...(references || []), ...additions];
+    const last = additions[additions.length - 1];
+    onUpdateRefs(next);
+    setSelectedRefId(last.id);
+    clearMedia();
+    const resolved = resolveRefMedia(last);
+    if (!resolved) return;
+    if (resolved === 'local') { loadLocalMediaBlob(last.address, urlRef, setMediaData, setMediaLoading); return; }
+    if (!isPreviewableMedia(last.address || '') && last.type === 'file') { setMediaData({ type: 'other', path: last.address }); return; }
+    setMediaData(resolved);
+  };
+
+  const processVariantPaths = async paths => {
+    if (CT_DEBUG) console.log('[CT:processVariantPaths]', paths?.length, 'paths, selectedVid:', selectedVid);
+    if (!selectedVid || !paths?.length) return;
     const newVars = [];
-    for (const file of files) {
-      const path = file.path || '';
-      const parsed = parseVariantFilename(file.name);
+    for (const path of paths) {
+      const name = fileNameFromPath(path);
+      const parsed = parseVariantFilename(name);
       let dur = 0;
-      if (file.name.toLowerCase().endsWith('.wav')) dur = await extractWavDurationFromFileObj(file);
-      newVars.push({ id: uid(), fileName: file.name, path, segment: parsed.segment || '(unset)', stem: parsed.stem || 'Fullmix', parsedVersion: parsed.version, duration: dur, addedAt: new Date().toISOString() });
+      if (name.toLowerCase().endsWith('.wav')) dur = await getWavDuration(path);
+      newVars.push({ id: uid(), fileName: name, path, segment: parsed.segment || '(unset)', stem: parsed.stem || 'Fullmix', parsedVersion: parsed.version, duration: dur, addedAt: new Date().toISOString() });
     }
-    const v = (cue.versions||[]).find(v => v.id === selectedVid); if (!v) return;
-    updVer(selectedVid, { variants: [...(v.variants||[]), ...newVars] });
+    const v = (cue.versions || []).find(x => x.id === selectedVid);
+    if (!v) return;
+    updVer(selectedVid, { variants: [...(v.variants || []), ...newVars] });
   };
 
   const updVariant = (vid, varId, ch) => {
     const v = (cue.versions||[]).find(v => v.id === vid); if (!v) return;
     updVer(vid, { variants: (v.variants||[]).map(x => x.id === varId ? { ...x, ...ch } : x) });
   };
+
+  // ── Drag-and-drop via Tauri native events (full file paths from Rust) ──
+  const [dragOver, setDragOver] = useState(false);
+  const dropTargetRef = useRef(tab); // which tab is active when drop lands
+
+  useEffect(() => { dropTargetRef.current = tab; }, [tab]);
+
+  useEffect(() => {
+    const onHover = () => { if (CT_DEBUG) console.log('[CT:DnD] tauri-file-drop-hover'); setDragOver(true); };
+    const onCancel = () => { setDragOver(false); };
+    const onDrop = async (e) => {
+      setDragOver(false);
+      const { paths } = e.detail || {};
+      if (CT_DEBUG) console.log('[CT:DnD] tauri-file-drop!', paths?.length, 'paths:', paths);
+      if (!paths?.length) return;
+
+      const activeTab = dropTargetRef.current;
+
+      if (activeTab === 'references') {
+        addCueReferencesFromPaths(paths);
+      } else if (activeTab === 'review' && selectedVersion) {
+        for (const p of paths) await ingestMediaPathOntoVersion(selectedVersion.id, p);
+      } else if (activeTab === 'variants' && selectedVid) {
+        await processVariantPaths(paths);
+      } else {
+        if (CT_DEBUG) console.log('[CT:DnD] drop ignored — tab:', activeTab, 'selectedVersion:', selectedVersion?.id, 'selectedVid:', selectedVid);
+      }
+    };
+
+    document.addEventListener('tauri-file-drop-hover', onHover);
+    document.addEventListener('tauri-file-drop-cancel', onCancel);
+    document.addEventListener('tauri-file-drop', onDrop);
+    if (CT_DEBUG) console.log('[CT:DnD] Tauri file-drop listeners registered');
+    return () => {
+      document.removeEventListener('tauri-file-drop-hover', onHover);
+      document.removeEventListener('tauri-file-drop-cancel', onCancel);
+      document.removeEventListener('tauri-file-drop', onDrop);
+    };
+  }, [references, selectedVersion, selectedVid, cue]);
+
+  const DZ_ACTIVE = { borderColor: 'rgba(107,164,255,0.7)', background: 'rgba(107,164,255,0.08)', boxShadow: '0 0 12px rgba(107,164,255,0.25) inset' };
 
   const TYPE_ICON = { file: '📄', url: '🔗', text: '📝' };
   const MUTED = 'var(--hp-muted, #8B6B5B)'; const BORDER = '1px solid var(--hp-border, #D4A574)';
@@ -2079,18 +3179,23 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 250, display: 'flex', flexDirection: 'column', background: 'var(--hp-surface, #FDF6E3)', color: 'var(--hp-text, #3B1010)' }}>
-      {/* Header with tab switcher */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 16px', borderBottom: BORDER, flexShrink: 0, background: 'var(--hp-card, #FFFBF0)' }}>
-        <div style={{ display: 'flex', borderRadius: 4, border: BORDER, overflow: 'hidden' }}>
-          {[['references','References'],['review','Review'],['variants','Variants']].map(([t,l],i) => (
-            <button key={t} onClick={() => setTab(t)} style={{ padding: '4px 13px', fontSize: 10, fontWeight: 700, background: tab === t ? 'rgba(211,166,37,0.15)' : 'transparent', color: tab === t ? ACCENT : MUTED, border: 'none', borderLeft: i > 0 ? BORDER : 'none', cursor: 'pointer' }}>{l}</button>
-          ))}
+      {/* Header with tab switcher — grid keeps cue title centered at any width */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: 10, padding: '6px 16px', borderBottom: BORDER, flexShrink: 0, background: 'var(--hp-card, #FFFBF0)' }}>
+        <div style={{ display: 'flex', justifyContent: 'flex-start', minWidth: 0 }}>
+          <div style={{ display: 'flex', borderRadius: 4, border: BORDER, overflow: 'hidden', flexShrink: 0 }}>
+            {[['references','References'],['review','Review'],['variants','Variants']].map(([t,l],i) => (
+              <button key={t} type="button" onClick={() => setTab(t)} style={{ padding: '4px 13px', fontSize: 10, fontWeight: 700, background: tab === t ? 'rgba(211,166,37,0.15)' : 'transparent', color: tab === t ? ACCENT : MUTED, border: 'none', borderLeft: i > 0 ? BORDER : 'none', cursor: 'pointer' }}>{l}</button>
+            ))}
+          </div>
         </div>
-        <span style={{ fontSize: 13, fontWeight: 700, fontFamily: 'Cinzel, serif' }}>{cue.name || 'Cue'}</span>
-        {groupName && <span style={{ fontSize: 11, color: MUTED }}>— {groupName}</span>}
-        <div style={{ flex: 1 }} />
-        <span style={{ fontSize: 10, color: MUTED }}>Esc to close</span>
-        <button onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 18, cursor: 'pointer', color: MUTED, lineHeight: 1 }}>✕</button>
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', minWidth: 0, maxWidth: 'min(92vw, 560px)' }}>
+          <span style={{ fontSize: 13, fontWeight: 700, fontFamily: 'Cinzel, serif', wordBreak: 'break-word' }}>{cue.name || 'Cue'}</span>
+          {groupName && <span style={{ fontSize: 11, color: MUTED }}>— {groupName}</span>}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <span style={{ fontSize: 10, color: MUTED }}>Esc to close</span>
+          <button type="button" onClick={onClose} style={{ background: 'none', border: 'none', fontSize: 18, cursor: 'pointer', color: MUTED, lineHeight: 1 }}>✕</button>
+        </div>
       </div>
 
       {/* ── REFERENCES TAB ─────────────────────────────────────────── */}
@@ -2099,18 +3204,21 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
           {renderMedia()}
           {/* Bottom: list + details */}
           <div style={{ height: '42%', flexShrink: 0, display: 'flex', borderTop: BORDER, minHeight: 160 }}>
-            {/* Left: Reference Materials */}
-            <div style={{ width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: BORDER, background: 'var(--hp-card, #FFFBF0)' }}>
+            {/* Left: Reference Materials — Tauri native drag-drop + browse */}
+            <div
+              style={{ width: 260, flexShrink: 0, display: 'flex', flexDirection: 'column', borderRight: BORDER, background: 'var(--hp-card, #FFFBF0)', boxSizing: 'border-box', border: '2px dashed rgba(107,164,255,0.28)', borderRadius: 4, transition: 'border-color 0.15s, background 0.15s, box-shadow 0.15s', ...(dragOver && tab === 'references' ? DZ_ACTIVE : {}) }}
+            >
               <div style={{ padding: '5px 12px', fontSize: 9, fontWeight: 900, textTransform: 'uppercase', letterSpacing: '0.08em', color: MUTED, borderBottom: '1px solid rgba(212,165,116,0.2)' }}>Reference Materials</div>
+              <button type="button" onClick={async () => { if (CT_DEBUG) console.log('[CT:UI] "Browse files…" (cue refs) clicked'); const paths = await browseAnyFilesMultiple(); if (CT_DEBUG) console.log('[CT:UI] cue refs browse returned', paths.length, 'paths'); addCueReferencesFromPaths(paths); }} style={{ margin: '6px 10px', padding: '6px 8px', fontSize: 10, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(107,164,255,0.4)', background: 'rgba(107,164,255,0.08)', color: '#6BA4FF', cursor: 'pointer' }}>Browse files…</button>
               <div style={{ flex: 1, overflowY: 'auto' }}>
-                {!(references||[]).length && <div style={{ padding: '14px 12px', fontSize: 11, fontStyle: 'italic', color: MUTED }}>No references yet.</div>}
+                {!(references||[]).length && <div style={{ padding: '8px 12px 14px', fontSize: 11, fontStyle: 'italic', color: MUTED }}>Drop files here or use Browse.</div>}
                 {(references||[]).map(ref => (
                   <div key={ref.id} onClick={() => selectRef(ref.id)}
                     style={{ padding: '6px 12px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid rgba(212,165,116,0.08)', background: selectedRefId === ref.id ? 'rgba(211,166,37,0.1)' : 'transparent' }}
                     onMouseEnter={e => { if (selectedRefId !== ref.id) e.currentTarget.style.background = 'rgba(211,166,37,0.04)'; }}
                     onMouseLeave={e => { if (selectedRefId !== ref.id) e.currentTarget.style.background = 'transparent'; }}>
                     <span style={{ fontSize: 11, flexShrink: 0 }}>{TYPE_ICON[ref.type]||'📄'}</span>
-                    <span style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ref.title || fileNameFromPath(ref.address) || 'Untitled'}</span>
+                    <span title={ref.title || fileNameFromPath(ref.address) || ''} style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ref.title || fileNameFromPath(ref.address) || 'Untitled'}</span>
                     <button onClick={e => { e.stopPropagation(); delRef(ref.id); }} style={{ background: 'none', border: 'none', fontSize: 10, cursor: 'pointer', color: '#E07070', opacity: 0.55, padding: 0, flexShrink: 0 }}>✕</button>
                   </div>
                 ))}
@@ -2208,6 +3316,8 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
                           {v.createdBy||''}{v.createdBy && v.actualDuration > 0 ? ' · ' : ''}{v.actualDuration > 0 ? fmtDur(v.actualDuration) : ''}
                         </div>
                       </div>
+                      <button type="button" onClick={e => { e.stopPropagation(); deleteVersionById(v.id); }} title="Delete version"
+                        style={{ flexShrink: 0, background: 'none', border: 'none', cursor: 'pointer', fontSize: 10, color: '#E07070', opacity: 0.75, padding: '0 2px' }}>✕</button>
                     </div>
                   );
                 })}
@@ -2235,19 +3345,23 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
               )}
             </div>
 
-            {/* Media files */}
-            <div style={{ width: 225, flexShrink: 0, padding: '7px 10px', display: 'flex', flexDirection: 'column', gap: 4, overflowY: 'auto' }}>
+            {/* Media files — Tauri native drag-drop zone + browse */}
+            <div
+              style={{ width: 225, flexShrink: 0, padding: '7px 10px', display: 'flex', flexDirection: 'column', gap: 4, overflowY: 'auto', border: '2px dashed rgba(107,164,255,0.28)', borderRadius: 4, margin: 2, transition: 'border-color 0.15s, background 0.15s, box-shadow 0.15s', ...(dragOver && tab === 'review' ? DZ_ACTIVE : {}) }}
+            >
               <span style={{ fontSize: 9, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: MUTED, flexShrink: 0 }}>Media</span>
               {!selectedVersion && <span style={{ fontSize: 10, color: MUTED, fontStyle: 'italic' }}>Select a version</span>}
               {selectedVersion && <>
                 {(selectedVersion.media||[]).map(m => (
                   <div key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
                     <button onClick={() => loadLocalMediaBlob(m.path, urlRef, setMediaData, setMediaLoading)} style={{ flex: 1, textAlign: 'left', background: 'rgba(107,164,255,0.08)', border: '1px solid rgba(107,164,255,0.18)', borderRadius: 3, padding: '3px 6px', cursor: 'pointer', color: '#6BA4FF', fontSize: 9, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={m.path}>▶ {m.name || fileNameFromPath(m.path)}</button>
-                    <button onClick={() => openPath(m.path)} style={{ padding: '3px 5px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(211,166,37,0.3)', background: 'rgba(211,166,37,0.08)', cursor: 'pointer', color: ACCENT, flexShrink: 0 }} title="Open file">→</button>
+                    <button onClick={() => openFileLocation(m.path)} style={{ padding: '3px 5px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(211,166,37,0.3)', background: 'rgba(211,166,37,0.08)', cursor: 'pointer', color: ACCENT, flexShrink: 0 }} title="Show file in Explorer">→</button>
                     <button onClick={() => removeVersionMedia(selectedVersion.id, m.id)} style={{ padding: '3px 4px', fontSize: 8, borderRadius: 3, border: '1px solid rgba(180,60,60,0.2)', background: 'rgba(180,60,60,0.06)', cursor: 'pointer', color: '#E07070', flexShrink: 0 }}>✕</button>
                   </div>
                 ))}
                 <button onClick={() => addVersionMedia(selectedVersion.id)} style={{ padding: '3px 8px', fontSize: 9, fontWeight: 600, borderRadius: 3, border: '1px solid rgba(107,164,255,0.3)', background: 'rgba(107,164,255,0.08)', color: '#6BA4FF', cursor: 'pointer', alignSelf: 'flex-start', marginTop: 2 }}>+ Add Media</button>
+                <button type="button" onClick={async () => { if (CT_DEBUG) console.log('[CT:UI] "Browse multiple…" (media) clicked, selectedVersion:', selectedVersion?.id); if (!selectedVersion) return; const paths = await browseMediaFilesMultiple(); if (CT_DEBUG) console.log('[CT:UI] media browse returned', paths.length, 'paths'); for (const p of paths) await ingestMediaPathOntoVersion(selectedVersion.id, p); }} style={{ padding: '3px 8px', fontSize: 9, fontWeight: 600, borderRadius: 3, border: '1px solid rgba(107,164,255,0.35)', background: 'rgba(107,164,255,0.06)', color: '#6BA4FF', cursor: 'pointer', alignSelf: 'flex-start' }}>Browse multiple…</button>
+                <span style={{ fontSize: 8, color: MUTED, fontStyle: 'italic' }}>Tauri: use buttons for full paths (drag/drop has no path).</span>
               </>}
             </div>
           </div>
@@ -2325,8 +3439,7 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
                   <option key={v.id} value={v.id}>{v.label}{cue.currentVersionId === v.id ? ' (current)' : ''}</option>
                 ))}
               </select>
-              <input ref={variantFileInputRef} type="file" multiple accept=".wav,.mp3,.mp4" style={{ display: 'none' }} onChange={async e => { if (e.target.files.length) await processVariantFiles(Array.from(e.target.files)); e.target.value = ''; }} />
-              <button onClick={() => variantFileInputRef.current?.click()} disabled={!selectedVersion}
+              <button type="button" onClick={async () => { if (CT_DEBUG) console.log('[CT:UI] "+ Browse WAVs" clicked, selectedVersion:', selectedVersion?.id); if (!selectedVersion) return; const paths = await browseMediaFilesMultiple(); if (CT_DEBUG) console.log('[CT:UI] variants browse returned', paths.length, 'paths'); await processVariantPaths(paths); }} disabled={!selectedVersion}
                 style={{ padding: '4px 10px', fontSize: 10, fontWeight: 600, borderRadius: 3, border: '1px solid rgba(107,164,255,0.35)', background: 'rgba(107,164,255,0.1)', color: '#6BA4FF', cursor: selectedVersion ? 'pointer' : 'default', opacity: selectedVersion ? 1 : 0.45 }}>
                 + Browse WAVs
               </button>
@@ -2334,21 +3447,15 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
               <div style={{ flex: 1 }} />
               {totalFiles > 0 && <button onClick={() => { if (confirm('Clear all variants for this version?')) updVer(selectedVid, { variants: [] }); }} style={{ padding: '3px 8px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(180,60,60,0.25)', background: 'rgba(180,60,60,0.06)', color: '#E07070', cursor: 'pointer' }}>Clear All</button>}
             </div>
-            {/* Drop zone + segments list */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px', position: 'relative' }}
-              onDragOver={e => { e.preventDefault(); if (selectedVersion) setVariantsDragging(true); }}
-              onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget)) setVariantsDragging(false); }}
-              onDrop={async e => { e.preventDefault(); setVariantsDragging(false); if (selectedVersion) await processVariantFiles(Array.from(e.dataTransfer.files)); }}>
-              {variantsDragging && selectedVersion && (
-                <div style={{ position: 'absolute', inset: 0, zIndex: 10, background: 'rgba(107,164,255,0.07)', border: '2px dashed rgba(107,164,255,0.5)', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
-                  <span style={{ fontSize: 15, fontWeight: 700, color: '#6BA4FF' }}>Drop WAV files here</span>
-                </div>
-              )}
+            {/* Variants list — Tauri native drag-drop + browse */}
+            <div
+              style={{ flex: 1, overflowY: 'auto', padding: '10px 14px', position: 'relative', transition: 'border-color 0.15s, background 0.15s, box-shadow 0.15s', ...(dragOver && tab === 'variants' ? { ...DZ_ACTIVE, border: '2px dashed rgba(107,164,255,0.7)' } : {}) }}
+            >
               {!selectedVersion && <div style={{ textAlign: 'center', padding: '48px 20px', color: MUTED, fontSize: 12 }}>Select a version above to manage its variant files.</div>}
               {selectedVersion && totalFiles === 0 && (
                 <div style={{ border: '2px dashed rgba(107,164,255,0.22)', borderRadius: 6, padding: '36px 20px', textAlign: 'center', color: MUTED }}>
                   <div style={{ fontSize: 22, marginBottom: 8 }}>📂</div>
-                  <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--hp-text, #3B1010)', marginBottom: 4 }}>Drag & drop WAV files here</div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--hp-text, #3B1010)', marginBottom: 4 }}>Drop WAVs here or browse</div>
                   <div style={{ fontSize: 10, marginBottom: 14, lineHeight: 1.6 }}>
                     Files are auto-organised by name convention:<br />
                     <code style={{ background: 'rgba(120,120,120,0.1)', padding: '1px 5px', borderRadius: 3, fontSize: 9 }}>CueName-vNN-Segment-Stem.wav</code>
@@ -2357,7 +3464,7 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
                     <em>Com-OV-01-v04-A-NoMel.wav</em> → Segment <strong>A</strong>, Stem <strong>NoMel</strong><br />
                     <em>Com-OV-01-v04-EndStinger-Fullmix.wav</em> → Segment <strong>EndStinger</strong>, Stem <strong>Fullmix</strong>
                   </div>
-                  <button onClick={() => variantFileInputRef.current?.click()} style={{ padding: '6px 16px', fontSize: 11, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(107,164,255,0.4)', background: 'rgba(107,164,255,0.12)', color: '#6BA4FF', cursor: 'pointer' }}>Browse Files</button>
+                  <button type="button" onClick={async () => { if (CT_DEBUG) console.log('[CT:UI] "Browse Files" (variants empty state) clicked'); const paths = await browseMediaFilesMultiple(); if (CT_DEBUG) console.log('[CT:UI] variants empty-state browse returned', paths.length, 'paths'); await processVariantPaths(paths); }} style={{ padding: '6px 16px', fontSize: 11, fontWeight: 600, borderRadius: 4, border: '1px solid rgba(107,164,255,0.4)', background: 'rgba(107,164,255,0.12)', color: '#6BA4FF', cursor: 'pointer' }}>Browse Files</button>
                 </div>
               )}
               {selectedVersion && totalFiles > 0 && sortedSegs.map(seg => {
@@ -2390,7 +3497,7 @@ function CueDetailsOverlay({ cue, groupName, onClose, onUpdateCue, references, n
                         <span style={{ flex: 1, fontSize: 9, fontFamily: 'monospace', color: MUTED, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={variant.path || variant.fileName}>{variant.fileName}</span>
                         {variant.duration > 0 && <span style={{ fontSize: 9, fontFamily: 'monospace', color: MUTED, flexShrink: 0, minWidth: 36 }}>{fmtDur(variant.duration)}</span>}
                         {variant.path && <button onClick={() => loadLocalMediaBlob(variant.path, urlRef, setMediaData, setMediaLoading)} style={{ padding: '2px 5px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(107,164,255,0.25)', background: 'rgba(107,164,255,0.08)', color: '#6BA4FF', cursor: 'pointer', flexShrink: 0 }} title="Preview">▶</button>}
-                        {variant.path && <button onClick={() => openPath(variant.path)} style={{ padding: '2px 4px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(211,166,37,0.25)', background: 'rgba(211,166,37,0.06)', color: ACCENT, cursor: 'pointer', flexShrink: 0 }} title="Open">→</button>}
+                        {variant.path && <button onClick={() => openFileLocation(variant.path)} style={{ padding: '2px 4px', fontSize: 9, borderRadius: 3, border: '1px solid rgba(211,166,37,0.25)', background: 'rgba(211,166,37,0.06)', color: ACCENT, cursor: 'pointer', flexShrink: 0 }} title="Show file in Explorer">→</button>}
                         <button onClick={() => updVer(selectedVid, { variants: (selectedVersion.variants||[]).filter(x => x.id !== variant.id) })} style={{ padding: '2px 4px', fontSize: 8, borderRadius: 3, border: '1px solid rgba(180,60,60,0.2)', background: 'rgba(180,60,60,0.06)', color: '#E07070', cursor: 'pointer', flexShrink: 0 }}>✕</button>
                       </div>
                     ))}
@@ -2600,6 +3707,7 @@ export default function CueTrackerView() {
   const [showHistory,       setShowHistory]       = useState(false);
   const [boardSentGroupIds, setBoardSentGroupIds] = useState(() => new Set());
   const [boardAvailable,    setBoardAvailable]    = useState(false);
+  const [wwiseBrowserCueId, setWwiseBrowserCueId] = useState(null);
   const syncTimerRef       = useRef(null);
   const initialSyncDoneRef = useRef(false);
   const storeRef           = useRef(store);
@@ -2607,6 +3715,7 @@ export default function CueTrackerView() {
   const settings      = store.settings || {};
   const dbPath        = settings.sharedDbPath || DEFAULT_DB_PATH;
   const workspaceRoot = settings.workspaceRoot || '';
+  const wwisePort     = settings.wwisePort || WAAPI_DEFAULT_PORT;
 
   const project = useMemo(() => {
     const p = (store.projects||[]).find(p => p.id === store.activeProjectId);
@@ -2742,27 +3851,40 @@ export default function CueTrackerView() {
 
   const updateCue = (cid, ch) => setProjectField({ cues: allCues.map(c => c.id === cid ? { ...c, ...ch, lastModifiedBy: userName, lastModifiedAt: new Date().toISOString() } : c) });
 
-  // Bidirectional child-cue link: setting child on parentId clears old children and sets the new one
+  /** Link newChildId as child of parentId without detaching other children */
   const setChildCue = (parentId, newChildId) => {
+    if (!newChildId) return;
     const now = new Date().toISOString();
+    const child = allCues.find(c => c.id === newChildId);
+    if (!child) return;
+    if (child.parentCueId && child.parentCueId !== parentId) {
+      alert(`"${child.name || child.id}" already has a parent. Detach it first.`);
+      return;
+    }
     setProjectField({
-      cues: allCues.map(c => {
-        if (c.parentCueId === parentId && c.id !== newChildId) return { ...c, parentCueId: '', lastModifiedBy: userName, lastModifiedAt: now };
-        if (newChildId && c.id === newChildId) {
-          if (c.parentCueId && c.parentCueId !== parentId) {
-            alert(`"${c.name||c.id}" already has a parent. Detach it first.`);
-            return c;
-          }
-          return { ...c, parentCueId: parentId, lastModifiedBy: userName, lastModifiedAt: now };
-        }
-        return c;
-      }),
+      cues: allCues.map(c =>
+        c.id === newChildId ? { ...c, parentCueId: parentId, lastModifiedBy: userName, lastModifiedAt: now } : c,
+      ),
     });
   };
-  const addCue    = (groupId) => {
-    const c = defaultCue({ groupId: groupId || allGroups[0]?.id || '' });
+
+  const addCue = (groupId, opts) => {
+    const name = nextNewCueName(allCues);
+    const c = defaultCue({ groupId: groupId != null && groupId !== '' ? groupId : '', name, production: 'TBD' });
     setProjectField({ cues: [...allCues, c] });
     setSelectedCueId(c.id);
+    if (opts?.openReview) {
+      setActiveTab('cues');
+      setOverlay({ type: 'cue-review', id: c.id });
+    }
+    if (opts?.selectInTable) {
+      setActiveTab('cues');
+      setOverlay(null);
+      const g = allGroups.find(x => x.id === groupId);
+      if (g?.name) setCueFilter(g.name);
+      else setCueFilter('');
+    }
+    return c;
   };
   const deleteCue = cid => {
     if (!confirm('Delete this cue?')) return;
@@ -2800,6 +3922,9 @@ export default function CueTrackerView() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', fontFamily: 'Crimson Text, Georgia, serif', background: 'var(--hp-surface, #FDF6E3)', color: 'var(--hp-text, #3B1010)' }}>
 
+      {/* DEBUG: version banner — remove after confirming drag-drop fix */}
+      {CT_DEBUG && <div style={{ background: '#d946ef', color: '#fff', textAlign: 'center', fontSize: 10, fontWeight: 900, fontFamily: 'monospace', padding: '2px 0', letterSpacing: '0.1em', flexShrink: 0, zIndex: 999 }}>CT DEBUG v3.5.0 · WAAPI Wwise Bridge + drag-drop (EXE v1.0.12+)</div>}
+
       {/* Top bar */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 12px', borderBottom: '1px solid var(--hp-border, #D4A574)', flexShrink: 0, background: 'var(--hp-card, #FFFBF0)', height: 36 }}>
         <span style={{ fontFamily: 'Cinzel, serif', fontWeight: 700, fontSize: 14, color: 'var(--hp-accent, #D3A625)', letterSpacing: '0.03em' }}>GrudgeDB</span>
@@ -2833,7 +3958,7 @@ export default function CueTrackerView() {
         ))}
         {activeTab === 'cues' && cueFilter && (
           <span style={{ fontSize: 10, color: '#6BA4FF', marginLeft: 8 }}>
-            Filtered: <strong>{cueFilter}</strong>
+            Filtered: <strong>{cueFilter === '!ungrouped' ? 'Ungrouped only' : cueFilter}</strong>
             <button onClick={() => { setCueFilter(''); setSelectedGroupId(null); }} style={{ marginLeft: 4, background: 'none', border: 'none', cursor: 'pointer', color: '#E07070', fontSize: 11, padding: 0 }}>✕</button>
           </span>
         )}
@@ -2850,22 +3975,24 @@ export default function CueTrackerView() {
           <GroupsTable
             project={project} allCues={allCues} allGroups={allGroups}
             onUpdateGroup={updateGroup} onAddGroup={addGroup} onDeleteGroup={deleteGroup}
-            onAddCue={addCue}
+            onAddCue={gid => addCue(gid, { selectInTable: true })}
             onOpenGroupDetails={id => setOverlay({ type: 'group-details', id })}
             onSendGroupToBoard={boardAvailable ? handleSendGroupToBoard : null} boardSentGroupIds={boardSentGroupIds}
             selectedGroupId={selectedGroupId}
             onSelectGroup={handleSelectGroup}
             onViewCues={handleViewCues}
+            onViewUngrouped={() => { setCueFilter('!ungrouped'); setActiveTab('cues'); }}
             addKnownName={addKnownName}
           />
         )}
         {activeTab === 'cues' && (
           <CuesTable
             project={project} allCues={allCues} allGroups={allGroups}
-            onUpdateCue={updateCue} onAddCue={addCue} onDeleteCue={deleteCue} onSetChildCue={setChildCue}
+            onUpdateCue={updateCue} onAddCue={gid => addCue(gid)} onDeleteCue={deleteCue} onSetChildCue={setChildCue}
             onOpenReferences={id => setOverlay({ type: 'cue-references', id })}
             onOpenReview={id => setOverlay({ type: 'cue-review', id })}
-            workspaceRoot={workspaceRoot}
+            workspaceRoot={workspaceRoot} wwisePort={wwisePort}
+            onOpenWwiseBrowser={cueId => setWwiseBrowserCueId(cueId)}
             selectedCueId={selectedCueId}
             onSelectCue={id => setSelectedCueId(id)}
             filter={cueFilter} onFilterChange={v => { setCueFilter(v); if (!v) setSelectedGroupId(null); }}
@@ -2899,6 +4026,21 @@ export default function CueTrackerView() {
           initialTab={overlay.type === 'cue-review' ? 'review' : 'references'}
         />
       )}
+
+      {wwiseBrowserCueId && (() => {
+        const browseCue = allCues.find(c => c.id === wwiseBrowserCueId);
+        return (
+          <WwiseBrowserOverlay
+            onClose={() => setWwiseBrowserCueId(null)}
+            cueName={browseCue?.name || ''}
+            wwisePort={wwisePort}
+            onLink={({ wwiseLocation, wwiseObjectId }) => {
+              updateCue(wwiseBrowserCueId, { wwiseLocation, wwiseObjectId });
+              setWwiseBrowserCueId(null);
+            }}
+          />
+        );
+      })()}
 
       <HistoryModal open={showHistory} onClose={() => setShowHistory(false)} dbPath={dbPath} onRestore={handleRestoreFromHistory} />
 

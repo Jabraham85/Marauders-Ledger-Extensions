@@ -660,6 +660,282 @@ function slotSortKey(slotStr) {
   return 5; // default to idle-priority
 }
 
+// ---------------------------------------------------------------------------
+// Behavior tag parsing — classify tagged animation entries from DA behaviors
+// ---------------------------------------------------------------------------
+
+const PHASE_TAG_MAP = {
+  'enter': 'enter',
+  'exit': 'exit',
+  'transition_in': 'transition_in',
+  'transitionin': 'transition_in',
+  'trin': 'transition_in',
+  'transition_out': 'transition_out',
+  'transitionout': 'transition_out',
+  'trout': 'transition_out',
+  'idle': 'idle',
+};
+
+function parseBehaviorTags(tags) {
+  const result = {
+    phase: null,
+    actorCount: null,
+    gender: null,
+    isSceneRig: false,
+    isVatpak: false,
+  };
+  if (!Array.isArray(tags)) return result;
+
+  for (const t of tags) {
+    const tl = t.toLowerCase().replace(/\s+/g, '_');
+
+    if (PHASE_TAG_MAP[tl]) {
+      result.phase = PHASE_TAG_MAP[tl];
+      continue;
+    }
+
+    const acm = /^actor_count_(\d+)$/i.exec(t);
+    if (acm) {
+      result.actorCount = parseInt(acm[1], 10);
+      continue;
+    }
+
+    if (/^female$/i.test(t)) { result.gender = 'F'; continue; }
+    if (/^male$/i.test(t)) { result.gender = 'M'; continue; }
+    if (/scenerig/i.test(t)) { result.isSceneRig = true; continue; }
+    if (/vatpak/i.test(t)) { result.isVatpak = true; continue; }
+  }
+
+  return result;
+}
+
+function applyBehaviorTaggedAnims(arks, behaviors, behaviorUeData) {
+  if (!Array.isArray(behaviorUeData) || !behaviorUeData.length) return;
+
+  const arkByName = {};
+  for (const ark of arks) arkByName[ark.name] = ark;
+
+  const behByName = {};
+  for (const b of behaviors) behByName[b.name] = b;
+
+  for (const bData of behaviorUeData) {
+    const beh = behByName[bData.name];
+    if (beh) {
+      beh.behaviorNameFromUe = bData.behaviorName || '';
+      beh.downstream = bData.downstream || '';
+      beh.socketLayout = bData.socketLayout || '';
+      beh.taggedEntries = (bData.entries || []).map(e => ({
+        ...e,
+        parsed: parseBehaviorTags(e.tags || []),
+      }));
+
+      beh.arks = [];
+      for (const arkRef of (bData.arkRefs || [])) {
+        if (arkByName[arkRef]) {
+          beh.arks.push(arkByName[arkRef]);
+          arkByName[arkRef].linkedDa = bData.name;
+        }
+      }
+
+      for (const entry of beh.taggedEntries) {
+        if (!entry.asset || entry.parsed.isSceneRig || entry.parsed.isVatpak) continue;
+        for (const ark of beh.arks) {
+          for (const anm of (ark.subAnims || [])) {
+            if (anm.raw === entry.asset || (anm.raw && entry.asset && anm.raw.includes(entry.asset))) {
+              anm.behaviorTags = entry.parsed;
+              anm.behaviorTagsRaw = entry.tags;
+            }
+          }
+          for (const anm of (ark.nonParentedAnims || [])) {
+            if (anm.raw === entry.asset || (anm.raw && entry.asset && anm.raw.includes(entry.asset))) {
+              anm.behaviorTags = entry.parsed;
+              anm.behaviorTagsRaw = entry.tags;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function buildBehaviorMap(behaviors) {
+  const map = {};
+  if (!Array.isArray(behaviors)) return map;
+  for (const b of behaviors) {
+    if (b && b.name) map[b.name] = b;
+  }
+  return map;
+}
+
+// ---------------------------------------------------------------------------
+// Phase helpers — classify animations by phase using behaviorTags + heuristics
+// ---------------------------------------------------------------------------
+
+function _isSceneRigOrVatpak(a) {
+  if (a.behaviorTags && (a.behaviorTags.isSceneRig || a.behaviorTags.isVatpak)) return true;
+  if (/^(SR_Station_|VPAK_Station_)/i.test(a.raw || '')) return true;
+  return false;
+}
+
+function _matchesUeEnterSlot(slot) {
+  const s = (slot || '').toLowerCase();
+  return s === 'entry' || s === 'enter' || s.startsWith('entry ') || s.startsWith('enter ');
+}
+
+function _matchesUeExitSlot(slot) {
+  const s = (slot || '').toLowerCase();
+  return s === 'exit' || s.startsWith('exit ');
+}
+
+function _isEnterAnim(a) {
+  if (a.behaviorTags && a.behaviorTags.phase) {
+    return a.behaviorTags.phase === 'enter';
+  }
+  if (a.isUeConnection && _matchesUeEnterSlot(a.slot)) return true;
+  if (a.isTransition && a.label === 'Enter') return true;
+  const s = String(a.slot || '').toLowerCase();
+  if (s === 'entry' || s === 'enter' || s.startsWith('entry ')) return true;
+  return false;
+}
+
+function _isTransitionInAnim(a) {
+  if (a.behaviorTags && a.behaviorTags.phase) {
+    return a.behaviorTags.phase === 'transition_in';
+  }
+  if (/_TrIn_|_Tr_Base2Sit_/i.test(a.raw || '')) return true;
+  const s = String(a.slot || '').toLowerCase();
+  if (s.includes('transition in') || s === 'trin') return true;
+  return false;
+}
+
+function _isTransitionOutAnim(a) {
+  if (a.behaviorTags && a.behaviorTags.phase) {
+    return a.behaviorTags.phase === 'transition_out';
+  }
+  if (/_TrOut_|_Tr_Sit2Base_/i.test(a.raw || '')) return true;
+  const s = String(a.slot || '').toLowerCase();
+  if (s.includes('transition out') || s === 'trout') return true;
+  return false;
+}
+
+function _isExitAnim(a) {
+  if (a.behaviorTags && a.behaviorTags.phase) {
+    return a.behaviorTags.phase === 'exit';
+  }
+  if (a.isUeConnection && _matchesUeExitSlot(a.slot)) return true;
+  if (a.isTransition && a.label === 'Exit') return true;
+  const s = String(a.slot || '').toLowerCase();
+  if (s === 'exit' || s.startsWith('exit ')) return true;
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Actor extraction and grouping
+// ---------------------------------------------------------------------------
+
+function extractActorIndex(animName, slot) {
+  const s = String(animName || '');
+  const m = /_A([1-4])(?:_|$|\b)/i.exec(s);
+  if (m) return parseInt(m[1], 10);
+  if (slot) {
+    const sm = /\bA([1-4])\b/i.exec(String(slot));
+    if (sm) return parseInt(sm[1], 10);
+  }
+  return 0;
+}
+
+function groupAnimsByActor(anims) {
+  const out = {};
+  for (const a of anims || []) {
+    const idx = extractActorIndex(a.raw, a.slot);
+    if (!out[idx]) out[idx] = [];
+    out[idx].push(a);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Idle collection and parent transition resolution
+// ---------------------------------------------------------------------------
+
+function _collectNonTransitionNonParentedIdles(ark, excludeRaws) {
+  const pool =
+    ark.subAnims && ark.subAnims.length
+      ? ark.subAnims
+      : ark.nonParentedAnims || [];
+  const excl = excludeRaws instanceof Set ? excludeRaws : new Set(excludeRaws || []);
+  return pool.filter(a => !a.isTransition && !a.isParented && !excl.has(a.raw) && !_isSceneRigOrVatpak(a));
+}
+
+function _findBehaviorForArk(ark, behaviorMap) {
+  if (!behaviorMap || !ark) return null;
+  if (ark.linkedDa && behaviorMap[ark.linkedDa]) return behaviorMap[ark.linkedDa];
+  for (const beh of Object.values(behaviorMap)) {
+    if (Array.isArray(beh.arks) && beh.arks.some(a => a.name === ark.name)) return beh;
+  }
+  return null;
+}
+
+function resolveParentTransitions(ark, behaviorMap) {
+  function walk(a, visited) {
+    var empty = { enters: [], transitionsIn: [], idles: [], transitionsOut: [], exits: [] };
+    if (!a || !a.name) {
+      empty.idles = _collectNonTransitionNonParentedIdles(ark || {}, []);
+      return empty;
+    }
+    if (visited.has(a.name)) {
+      empty.idles = _collectNonTransitionNonParentedIdles(ark, []);
+      return empty;
+    }
+    visited.add(a.name);
+
+    const pool = (a.nonParentedAnims || []).concat(
+      (a.subAnims || []).filter(s => !(a.nonParentedAnims || []).some(n => n.raw === s.raw))
+    );
+
+    let enters = pool.filter(_isEnterAnim);
+    let transitionsIn = pool.filter(_isTransitionInAnim);
+    let transitionsOut = pool.filter(_isTransitionOutAnim);
+    let exits = pool.filter(_isExitAnim);
+
+    const classifiedRaws = new Set(
+      enters.concat(transitionsIn, transitionsOut, exits).map(x => x.raw)
+    );
+
+    if (enters.length === 0 && exits.length === 0 && behaviorMap) {
+      const beh = _findBehaviorForArk(a, behaviorMap);
+      const parArks = beh && Array.isArray(beh.arks) ? beh.arks : [];
+      for (const pa of parArks) {
+        if (!pa || pa.name === a.name) continue;
+        const sub = walk(pa, visited);
+        if (sub.enters.length || sub.exits.length) {
+          sub.enters.forEach(x => classifiedRaws.add(x.raw));
+          sub.transitionsIn.forEach(x => classifiedRaws.add(x.raw));
+          sub.transitionsOut.forEach(x => classifiedRaws.add(x.raw));
+          sub.exits.forEach(x => classifiedRaws.add(x.raw));
+          return {
+            enters: sub.enters,
+            transitionsIn: transitionsIn.length > 0 ? transitionsIn : sub.transitionsIn,
+            idles: _collectNonTransitionNonParentedIdles(ark, classifiedRaws),
+            transitionsOut: transitionsOut.length > 0 ? transitionsOut : sub.transitionsOut,
+            exits: sub.exits,
+          };
+        }
+      }
+    }
+
+    return {
+      enters,
+      transitionsIn,
+      idles: _collectNonTransitionNonParentedIdles(ark, classifiedRaws),
+      transitionsOut,
+      exits,
+    };
+  }
+
+  return walk(ark, new Set());
+}
+
 /**
  * Take the raw result from `bridge.getArksByCategory()` and apply the
  * connection data to the ARK records already in a scan result.
@@ -769,4 +1045,15 @@ export {
   STATION_TYPES_STAND,
   STATION_TYPES_PRONE,
   ALL_KNOWN_STATION_TYPES,
+  parseBehaviorTags,
+  applyBehaviorTaggedAnims,
+  buildBehaviorMap,
+  resolveParentTransitions,
+  extractActorIndex,
+  groupAnimsByActor,
+  _isEnterAnim,
+  _isExitAnim,
+  _isTransitionInAnim,
+  _isTransitionOutAnim,
+  _isSceneRigOrVatpak,
 };

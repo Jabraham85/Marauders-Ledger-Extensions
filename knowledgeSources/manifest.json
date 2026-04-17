@@ -1,8 +1,8 @@
 {
   "id": "knowledgeSources",
   "name": "Knowledge Sources",
-  "version": "1.0.7",
-  "description": "Add custom files (PDF, DOCX, Excel, CSV, TXT), URLs, or entire wiki sites to expand the AI knowledge base.",
+  "version": "1.2.0",
+  "description": "Knowledge Sources Hub: 3-tab dashboard (Overview, Connectors, Custom Sources) with Confluence sync controls, shared shard management, and hierarchical taxonomy grouping.",
   "author": "WB Games Studio",
   "category": "ai",
   "icon": "book",

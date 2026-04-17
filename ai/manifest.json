@@ -1,8 +1,8 @@
 {
   "id": "ai",
   "name": "AI Assistant",
-  "version": "2.9.0",
-  "description": "Multi-format LLM client supporting Ollama, OpenAI, and custom endpoints. RAG-aware chat with professor agent routing, extended search mode, Deep Dive multi-round search with preliminary findings and clarifying questions, and cost estimation.",
+  "version": "2.22.0",
+  "description": "Multi-format LLM client (OpenAI / Luna / Anthropic) with Sign-in-with-Claude OAuth + PKCE for using your Claude.ai Pro/Max subscription, plus RAG grounding, professor agent routing, extended/deep dive search, response memory, board & mission kernel export, taxonomy-aware source chips, /wiki and /potterdb picker with page-level drill-down, IP-authorized lore prompts, agentic workspace with file explorer, project tree, tool-calling loop, image/screenshot vision support, workspace folder browser, .ledger-rules injection, custom agents with per-agent tool restrictions, multi-agent orchestration, think/refinePlan self-reflection, copy-on-write file locking, Agent/Plan/Debug modes, Cursor-style input with inline model selector, trigram-indexed fast search, token budget controls with post-call enforcement and session-cumulative tracking, image generation via DALL-E/Luna, mid-run user messaging, continuous autonomous mode, rich inline tool trace cards (file diffs, search results, terminal output), and fixed dropdown z-index layering.",
   "author": "WB Games Studio",
   "category": "ai",
   "icon": "sparkles",
@@ -11,7 +11,8 @@
   "provides": {
     "entries": {
       "service": "aiLlmService.js",
-      "view": "AiChatView.jsx"
+      "view": "AiChatView.jsx",
+      "settings": "SettingsBridge.jsx"
     },
     "view": {
       "id": "ai-chat",

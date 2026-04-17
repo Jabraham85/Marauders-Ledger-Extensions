@@ -642,6 +642,7 @@ function normalizeChunk(raw) {
     url: raw.url || null,
     lastModified: raw.lastModified || null,
     metadata: raw.metadata || {},
+    taxonomy: raw.taxonomy || null,
   };
 }
 
@@ -716,7 +717,7 @@ var SourceRegistry = (function () {
   SR.prototype.getSources = function () {
     var sources = [];
     this._sourceIndex.forEach(function (meta, sourceId) {
-      sources.push({ sourceId: sourceId, sourceKind: meta.sourceKind, sourceLabel: meta.sourceLabel, chunkCount: meta.chunkIds.size });
+      sources.push({ sourceId: sourceId, sourceKind: meta.sourceKind, sourceLabel: meta.sourceLabel, chunkCount: meta.chunkIds.size, taxonomy: meta.taxonomy || null });
     });
     return sources;
   };
@@ -732,9 +733,10 @@ var SourceRegistry = (function () {
       normalized.push(normalizeChunk(rawChunks[i]));
     }
     if (!this._sourceIndex.has(sourceId) && normalized.length > 0) {
-      this._sourceIndex.set(sourceId, { sourceKind: normalized[0].sourceKind, sourceLabel: normalized[0].sourceLabel, chunkIds: new Set() });
+      this._sourceIndex.set(sourceId, { sourceKind: normalized[0].sourceKind, sourceLabel: normalized[0].sourceLabel, taxonomy: normalized[0].taxonomy || null, chunkIds: new Set() });
     }
     var meta = this._sourceIndex.get(sourceId);
+    if (meta && !meta.taxonomy && normalized.length > 0 && normalized[0].taxonomy) meta.taxonomy = normalized[0].taxonomy;
     for (var j = 0; j < normalized.length; j++) { this._chunks.push(normalized[j]); if (meta) meta.chunkIds.add(normalized[j].id); }
     this._entityIndex.rebuild(this._chunks);
     if (!skipIndexRebuild) this._invertedIndex.build(this._chunks);
@@ -845,7 +847,7 @@ var SourceRegistry = (function () {
       }
       bySource.forEach(function (chunks, sourceId) {
         reg._chunks = reg._chunks.concat(chunks);
-        reg._sourceIndex.set(sourceId, { sourceKind: chunks[0].sourceKind, sourceLabel: chunks[0].sourceLabel, chunkIds: new Set(chunks.map(function (ch) { return ch.id; })) });
+        reg._sourceIndex.set(sourceId, { sourceKind: chunks[0].sourceKind, sourceLabel: chunks[0].sourceLabel, taxonomy: chunks[0].taxonomy || null, chunkIds: new Set(chunks.map(function (ch) { return ch.id; })) });
       });
     }
     reg._entityIndex.rebuild(reg._chunks);
@@ -1967,6 +1969,21 @@ var RAGManager = (function () {
     return shared.concat(personal).map(function (s) { return Object.assign({}, s, { active: !disabled.has(s.sourceId) }); });
   };
 
+  RM.prototype.getShardInfo = function () {
+    var sharedSources = this._shared.getSources();
+    var disabled = new Set(this._config.disabledSources || []);
+    return sharedSources.map(function (s) {
+      return {
+        shardId: s.sourceId,
+        sourceKind: s.sourceKind,
+        sourceLabel: s.sourceLabel,
+        chunkCount: s.chunkCount,
+        taxonomy: s.taxonomy || null,
+        active: !disabled.has(s.sourceId),
+      };
+    });
+  };
+
   // Fetches up to `topN` chunks for a named sourceId from personal-then-shared registries.
   // Optional `sectionTitle` restricts to chunks of that title only.
   RM.prototype.fetchChunksForSource = function (sourceId, topN, sectionTitle) {
@@ -2418,6 +2435,7 @@ var RAGManager = (function () {
                   url: obj.url || null,
                   lastModified: obj.lastModified || null,
                   metadata: obj.extra || {},
+                  taxonomy: obj.taxonomy || null,
                 });
               } catch (e) {}
             }
@@ -2734,6 +2752,8 @@ function init(appAPI) {
     });
   };
 
+  appAPI.ragGetShardInfo = function () { return mgr.getShardInfo(); };
+
   appAPI.ragGetEngineInfo = function () {
     var cfg = mgr.getConfig();
     return {
@@ -2901,7 +2921,7 @@ function destroy(appAPI) {
     'ragGetAgents', 'ragAddSource', 'ragRemoveSource', 'ragLoadShared', 'ragSaveShared',
     'ragGetCompiledKnowledge', 'ragIndexCustom', 'ragAddFiles', 'ragAddFolder', 'ragAddUrl', 'ragAddToSource',
     'ragGenerateContext', 'onRagProgress', 'onRagSearchProgress',
-    'ragCompareSearch', 'ragGetEngineInfo', 'ragFetchPinnedChunks', 'ragGetSourceSections', 'ragFetchNeighborChunks'];
+    'ragCompareSearch', 'ragGetEngineInfo', 'ragGetShardInfo', 'ragFetchPinnedChunks', 'ragGetSourceSections', 'ragFetchNeighborChunks'];
   ragKeys.forEach(function (key) {
     delete appAPI[key];
     if (window.electronAPI && window.electronAPI !== appAPI) delete window.electronAPI[key];

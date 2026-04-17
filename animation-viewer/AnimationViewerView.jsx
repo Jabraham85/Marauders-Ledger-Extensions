@@ -2,9 +2,15 @@ import React, {
   useState, useEffect, useRef, useCallback, useMemo, memo,
 } from 'react';
 import { useTheme, W } from '../theme/ThemeProvider';
-import { scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData, applyArkConnectionsData, stationTypeCategory } from './animationScanner.js';
+import {
+  scanAnimations, scanVideoFolder, matchVideosToArks, applyUeParentageData, applyArkConnectionsData, stationTypeCategory,
+  resolveParentTransitions, extractActorIndex, groupAnimsByActor,
+  _isEnterAnim, _isExitAnim, _isTransitionInAnim, _isTransitionOutAnim, _isSceneRigOrVatpak,
+  parseBehaviorTags, applyBehaviorTaggedAnims, buildBehaviorMap,
+} from './animationScanner.js';
 import { UERemoteBridge } from './ueRemoteBridge.js';
 import { UEExportManager } from './ueExportManager.js';
+import { ThreeViewer, readGlbAsArrayBuffer, readFileAsArrayBuffer } from './ThreeViewer.jsx';
 
 // ---------------------------------------------------------------------------
 // Config — with sensible defaults baked in
@@ -15,6 +21,9 @@ var CONFIG_DEFAULTS = {
   rcHost: 'localhost',
   rcHttpPort: 30010,
   rcWsPort: 30020,
+  // JSON map of propType keyword → UE content path for auto-prop loading.
+  // e.g. {"Stairs":"/Game/Art/Props/Stairs/SM_Stairs","Bench":"/Game/Gameplay/Stations/SM_Bench_FS"}
+  propTypeMap: '{}',
   autoConnect: false,
   autoFetchParentage: false,
   exportResolution: '1920x1080',
@@ -24,12 +33,15 @@ var CONFIG_DEFAULTS = {
   arkCategoryPath: '/Game/Gameplay/Stations/ARK_Files/ARK_Category/ARK_Category_Stations_Generic',
   // UE path for the ARK_Files folder (used in the Python query)
   arkFilesUEPath: '/Game/Gameplay/Stations/ARK_Files',
-  // Female default: Poppy Sweeting (F_MED_NRW)
-  skeletonPathFemale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_f_med_nrw_rig',
-  // Male default: generic male student (M_MED_NRW) — same build as Garreth Weasley
+  // Female default: Poppy Sweeting full character (AC asset — resolves body + clothing SMIC layers)
+  skeletonPathFemale: '/Game/RiggedObjects/Characters/Human/AC/Student/AC_PoppySweeting',
+  // Male default: generic male student rig (bare skeleton — no AC asset known yet)
   skeletonPathMale: '/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_m_med_nrw_rig',
-  // Comma-separated UE content paths scanned when browsing props
-  propSearchPaths: '/Game/Gameplay/Stations,/Game/Art/Props/Stations',
+  // Comma-separated UE content paths scanned when browsing props.
+  // Include broad paths so individual chairs/benches/furniture show up alongside station layouts.
+  propSearchPaths: '/Game/Art/Props,/Game/Gameplay/Stations',
+  // Local folder where GLB exports are cached for the 3D viewer
+  glbCachePath: 'C:\\Temp\\LedgerGlbCache',
 };
 
 function loadConfig() {
@@ -77,6 +89,51 @@ function saveScanCache(scanResult, videoMap, ueResolvedArks, contentRoot) {
 
 function clearScanCache() {
   try { localStorage.removeItem(SCAN_CACHE_KEY); } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Model cache — persist exported GLB paths so re-export from UE isn't needed
+// every session. Maps UE asset path → local GLB file path + metadata.
+// Stored on disk (not localStorage) to avoid the 5MB quota.
+// ---------------------------------------------------------------------------
+var MODEL_CACHE_KEY = 'animation-viewer/v1/model-cache';
+
+function loadModelCache() {
+  try {
+    var raw = localStorage.getItem(MODEL_CACHE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+function saveModelCache(cache) {
+  try {
+    var payload = JSON.stringify(cache);
+    if (payload.length > 512 * 1024) {
+      var keys = Object.keys(cache);
+      var sorted = keys.sort(function(a, b) { return (cache[a].usedAt || 0) - (cache[b].usedAt || 0); });
+      while (sorted.length > 50) { delete cache[sorted.shift()]; }
+      payload = JSON.stringify(cache);
+    }
+    localStorage.setItem(MODEL_CACHE_KEY, payload);
+  } catch {}
+}
+
+function modelCacheGet(uePath) {
+  var cache = loadModelCache();
+  var entry = cache[uePath];
+  if (!entry || !entry.glbPath) return null;
+  return entry;
+}
+
+function modelCachePut(uePath, glbPath, meta) {
+  var cache = loadModelCache();
+  cache[uePath] = Object.assign({}, cache[uePath], meta || {}, {
+    glbPath: glbPath,
+    uePath: uePath,
+    usedAt: Date.now(),
+  });
+  saveModelCache(cache);
+  return cache[uePath];
 }
 
 function timeAgo(iso) {
@@ -157,6 +214,16 @@ function anmTypeColor(label) {
   if (!label) return '#94a3b8';
   var base = label.replace(/ v\d+$/, '').replace(/^Idle$/, 'Idle');
   return ANM_TYPE_COLORS[base] || '#60a5fa';
+}
+
+function phaseTypeColor(phaseType) {
+  if (phaseType === 'enter') return '#34d399';
+  if (phaseType === 'exit') return '#f87171';
+  if (phaseType === 'idle') return '#60a5fa';
+  if (phaseType === 'transition') return '#a78bfa';
+  if (phaseType === 'transition_in') return '#2dd4bf';
+  if (phaseType === 'transition_out') return '#fb923c';
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,7 +419,7 @@ var VideoPreviewPanel = memo(function VideoPreviewPanel({
 // ---------------------------------------------------------------------------
 var AnimEntryRow = memo(function AnimEntryRow({
   anm, ark, selected, hasVideo, ueConnected, ueResolved,
-  onSelect, onPreview, onPlayInUE, onExport, onAddToSeq,
+  onSelect, onPreview, onPlayInUE, onExport, onAddToSeq, onSendTo3D,
 }) {
   var color = anmTypeColor(anm.label);
   var isParentedInfo = ueResolved ? anm.isParented : anm.parentedHeuristic;
@@ -403,6 +470,10 @@ var AnimEntryRow = memo(function AnimEntryRow({
         )}
         <button onClick={function() { onAddToSeq(anm, ark); }}
           style={{ padding: '2px 5px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5', background: '#1e1b4b', color: '#a5b4fc', cursor: 'pointer' }}>+Seq</button>
+        {ueConnected && anm.uePath && (
+          <button onClick={function() { if (onSendTo3D) onSendTo3D(anm, ark); }}
+            style={{ padding: '2px 5px', fontSize: 9, borderRadius: 3, border: '1px solid #059669', background: '#064e3b', color: '#34d399', cursor: 'pointer' }} title="Export GLB and send to 3D Viewer">→3D</button>
+        )}
         {ueConnected && (
           <button onClick={function() { onPlayInUE(anm, ark); }}
             style={{ padding: '2px 5px', fontSize: 9, borderRadius: 3, border: '1px solid #1d4ed8', background: '#1e3a5f', color: '#60a5fa', cursor: 'pointer' }}>UE▶</button>
@@ -422,7 +493,7 @@ var AnimEntryRow = memo(function AnimEntryRow({
 // ---------------------------------------------------------------------------
 var ArkGroupRow = memo(function ArkGroupRow({
   ark, expanded, onToggle, nonParentedCount, parentedCount, hasAnyVideo, ueConnected, ueResolved,
-  onExportAll, onAddAllToSeq, onRefreshParentage,
+  onExportAll, onAddAllToSeq, onAddArkToSeq, hasBehaviorData, onRefreshParentage,
 }) {
   var sitColor = stationColor(ark);
 
@@ -464,6 +535,13 @@ var ArkGroupRow = memo(function ArkGroupRow({
 
         {/* Actions */}
         <div style={{ display: 'flex', gap: 3, flexShrink: 0 }} onClick={function(e) { e.stopPropagation(); }}>
+          {onAddArkToSeq && (
+            <button onClick={function(e) { e.stopPropagation(); onAddArkToSeq(ark); }}
+              style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3, border: '1px solid #334155', background: '#1e293b', color: '#60a5fa', cursor: 'pointer' }}
+              title="Add Enter → TrIn → Idle → TrOut → Exit to sequence">
+              +Seq ▶
+            </button>
+          )}
           <button onClick={onAddAllToSeq}
             title={nonParentedCount > 0 ? 'Add all to sequence' : 'No animations to add — check UE Debug'}
             style={{ padding: '2px 6px', fontSize: 9, borderRadius: 3, border: '1px solid #4f46e5',
@@ -523,60 +601,119 @@ var ExportJobRow = memo(function ExportJobRow({ job, onCancel }) {
 // ---------------------------------------------------------------------------
 // Sequence clip
 // ---------------------------------------------------------------------------
-var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, onDragStart, onDragOver, isDragging, isDropTarget, onAssignProp, onRemoveProp }) {
-  var color = anmTypeColor(clip.animLabel);
+var PHASE_LABELS = { enter: 'ENTER', exit: 'EXIT', idle: 'IDLE', transition: 'TRANS', transition_in: 'TR-IN', transition_out: 'TR-OUT' };
+var PHASE_BG     = { enter: '#065f4618', exit: '#7f1d1d18', idle: '#1e293b18', transition: '#78350f18', transition_in: '#0d948418', transition_out: '#9a350018' };
+
+var SequenceClip = memo(function SequenceClip({
+  clip, index, total, onRemove, onDragStart, onDragHover, isDragging, isDropTarget, onAssignProp, onRemoveProp,
+  showConnector, showCharacterLabel,
+}) {
+  var phaseColor = phaseTypeColor(clip.phaseType);
+  var color = phaseColor || anmTypeColor(clip.animLabel);
   var hasVideo = !!clip.videoPath;
   var hasUe = !!clip.uePath;
   var hasProp = !!clip.propName;
+  var tags = clip.arkTags || {};
+  var showConn = showConnector !== undefined ? showConnector : (index < total - 1);
+  var phaseLabel = PHASE_LABELS[clip.phaseType] || clip.phaseType || clip.animLabel || 'ANIM';
+  var phaseBg = PHASE_BG[clip.phaseType] || '#1e293b18';
+
+  var tagPills = [];
+  if (tags.sitType) tagPills.push({ label: tags.sitType, bg: '#0c4a6e', color: '#7dd3fc', border: '#0ea5e955' });
+  if (tags.slotConfig) tagPills.push({ label: tags.slotConfig, bg: '#312e81', color: '#a5b4fc', border: '#6366f155' });
+  if (tags.propType) tagPills.push({ label: tags.propType, bg: '#4c1d9522', color: '#c4b5fd', border: '#6d28d944' });
+  if (tags.characterTag) tagPills.push({ label: tags.characterTag, bg: '#064e3b', color: '#6ee7b7', border: '#10b98155' });
+  if (tags.gender) tagPills.push({ label: tags.gender === 'M' ? 'Male' : tags.gender === 'F' ? 'Female' : tags.gender, bg: '#1e293b', color: '#94a3b8', border: '#334155' });
+  var isShared = clip.isSharedTransition;
+
+  var animAssetName = clip.animRaw || '';
+  var shortAnimName = animAssetName.split('/').pop().split('.')[0];
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative' }}>
       <div
-        onPointerDown={function(e) { e.currentTarget.setPointerCapture(e.pointerId); onDragStart(e, index); }}
-        onPointerEnter={function() { onDragOver(index); }}
+        onPointerDown={function(e) { if (e.button === 0) onDragStart(e, index); }}
+        onPointerMove={function() { onDragHover(index); }}
         style={{
-          width: 160, borderRadius: 6,
-          background: color + '18',
-          border: isDropTarget ? '2px dashed ' + color : '2px solid ' + color + '55',
-          borderLeft: '4px solid ' + color,
-          display: 'flex', flexDirection: 'column', gap: 2,
-          padding: '6px 8px 6px 8px', cursor: isDragging ? 'grabbing' : 'grab',
-          opacity: isDragging ? 0.45 : 1, userSelect: 'none', touchAction: 'none', position: 'relative',
-          transform: isDropTarget && !isDragging ? 'scale(1.04)' : 'none',
-          transition: 'transform 0.1s, border 0.1s',
+          width: 220, borderRadius: 6,
+          background: phaseBg,
+          border: isDropTarget ? '2px dashed ' + color : '1px solid ' + color + '44',
+          borderLeft: '4px solid ' + (phaseColor || color),
+          display: 'flex', flexDirection: 'column', gap: 3,
+          padding: '7px 9px 8px', cursor: isDragging ? 'grabbing' : 'grab',
+          opacity: isDragging ? 0.4 : 1, userSelect: 'none', touchAction: 'none', position: 'relative',
+          transform: isDropTarget && !isDragging ? 'scale(1.03) translateY(-2px)' : 'none',
+          transition: 'transform 0.12s ease, border 0.12s ease, opacity 0.12s ease, box-shadow 0.12s ease',
+          boxShadow: isDropTarget ? '0 4px 12px rgba(0,0,0,0.3)' : 'none',
         }}
       >
-        {/* Header row: position badge + slot label + status dots */}
+        {/* Header: phase badge + index + status dots */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <span style={{ fontSize: 9, fontWeight: 700, color: '#475569', background: '#1e293b', borderRadius: 3, padding: '1px 4px', minWidth: 16, textAlign: 'center' }}>#{index + 1}</span>
-          <span style={{ fontSize: 10, fontWeight: 700, color, textTransform: 'uppercase', letterSpacing: '0.06em', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.animLabel || 'Anim'}</span>
-          <span title={hasUe ? 'UE path available — can play live' : 'No UE path'}
+          <span style={{
+            fontSize: 9, fontWeight: 800, color: phaseColor || color, textTransform: 'uppercase',
+            letterSpacing: '0.08em', background: (phaseColor || color) + '22',
+            padding: '2px 6px', borderRadius: 3, border: '1px solid ' + (phaseColor || color) + '44',
+          }}>{phaseLabel}</span>
+          {isShared && <span style={{ fontSize: 8, fontWeight: 700, color: '#facc15', background: '#facc1518', padding: '1px 4px', borderRadius: 3, border: '1px solid #facc1533' }}>SHARED</span>}
+          <span style={{ fontSize: 9, fontWeight: 600, color: '#475569' }}>#{index + 1}</span>
+          <div style={{ flex: 1 }} />
+          <span title={hasUe ? 'UE path — can play live' : 'No UE path'}
             style={{ width: 7, height: 7, borderRadius: '50%', background: hasUe ? '#a78bfa' : '#334155', flexShrink: 0 }} />
-          <span title={hasVideo ? 'Video export matched' : 'No video export yet'}
+          <span title={hasVideo ? 'Video export matched' : 'No video export'}
             style={{ width: 7, height: 7, borderRadius: '50%', background: hasVideo ? '#4ade80' : '#334155', flexShrink: 0 }} />
         </div>
-        <div style={{ fontSize: 11, fontWeight: 600, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{clip.behaviorName || clip.arkName}</div>
-        <div style={{ fontSize: 10, color: '#64748b' }}>{clip.sitType} · {clip.slotConfig}</div>
-        {/* Prop badge */}
-        {hasProp && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 3, marginTop: 1 }}>
-            <span style={{ fontSize: 9, background: '#0ea5e918', border: '1px solid #0ea5e940', color: '#38bdf8', borderRadius: 3, padding: '1px 5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 110 }}>⬡ {clip.propName}</span>
-            <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemoveProp(clip.clipId); }}
-              style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 10, padding: 0, lineHeight: 1 }}>×</button>
+
+        {/* Behavior name (primary label) */}
+        <div style={{ fontSize: 13, fontWeight: 700, color: '#f1f5f9', lineHeight: 1.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {clip.behaviorName || clip.arkName}
+        </div>
+
+        {/* Character label */}
+        {showCharacterLabel && clip.characterLabel && (
+          <div style={{ fontSize: 10, color: '#60a5fa', fontWeight: 600 }}>{clip.characterLabel}</div>
+        )}
+
+        {/* Animation asset name */}
+        {shortAnimName && (
+          <div title={animAssetName} style={{
+            fontSize: 10, color: '#8b9cb8', fontFamily: 'monospace',
+            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            background: '#0f172a', borderRadius: 3, padding: '2px 5px', marginTop: 1,
+            border: '1px solid #1e293b',
+          }}>{shortAnimName}</div>
+        )}
+
+        {/* Tag pills */}
+        {tagPills.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, marginTop: 1 }}>
+            {tagPills.map(function(p, i) {
+              return <span key={i} style={{ fontSize: 10, fontWeight: 600, padding: '2px 6px', borderRadius: 4, background: p.bg, color: p.color, border: '1px solid ' + p.border, lineHeight: 1.2 }}>{p.label}</span>;
+            })}
           </div>
         )}
-        {/* Remove button */}
+
+        {/* Prop assignment badge */}
+        {hasProp && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 3, marginTop: 1 }}>
+            <span style={{ fontSize: 10, background: '#0ea5e918', border: '1px solid #0ea5e940', color: '#38bdf8', borderRadius: 3, padding: '2px 6px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 150 }}>⬡ {clip.propName}</span>
+            <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemoveProp(clip.clipId); }}
+              style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 11, padding: 0, lineHeight: 1 }}>×</button>
+          </div>
+        )}
+
+        {/* Remove */}
         <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onRemove(index); }}
-          style={{ position: 'absolute', top: 3, right: 5, background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 13 }}>×</button>
+          style={{ position: 'absolute', top: 4, right: 6, background: 'none', border: 'none', color: '#475569', cursor: 'pointer', fontSize: 14, lineHeight: 1 }}>×</button>
       </div>
-      {/* Assign prop button below card */}
+      {/* Prop assign button */}
       <button onPointerDown={function(e) { e.stopPropagation(); }} onClick={function() { onAssignProp(clip.clipId); }}
         style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3, border: '1px solid #334155',
           background: hasProp ? '#0c4a6e' : 'none', color: hasProp ? '#38bdf8' : '#475569', cursor: 'pointer' }}>
         {hasProp ? '⬡ Change Prop' : '+ Prop'}
       </button>
       {/* Arrow connector */}
-      {index < total - 1 && (
-        <div style={{ position: 'absolute', right: -18, top: 36, color: '#475569', fontSize: 16, pointerEvents: 'none' }}>→</div>
+      {showConn && (
+        <div style={{ position: 'absolute', right: -18, top: 50, color: '#475569', fontSize: 16, pointerEvents: 'none' }}>→</div>
       )}
     </div>
   );
@@ -585,6 +722,62 @@ var SequenceClip = memo(function SequenceClip({ clip, index, total, onRemove, on
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Model Library — shows all cached GLB models so the user can see what's ready
+// without needing UE connected.
+// ---------------------------------------------------------------------------
+var ModelLibraryPanel = memo(function ModelLibraryPanel() {
+  var [cache, setCache] = useState(loadModelCache);
+  var entries = Object.values(cache).sort(function(a, b) { return (b.usedAt || 0) - (a.usedAt || 0); });
+
+  function clearAll() {
+    localStorage.removeItem(MODEL_CACHE_KEY);
+    setCache({});
+  }
+
+  if (entries.length === 0) {
+    return (
+      <div style={{ marginTop: 24, padding: 16, borderRadius: 6, background: '#1a2035', border: '1px solid #334155' }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Model Library</div>
+        <div style={{ fontSize: 12, color: '#64748b' }}>No cached models yet. Load a character in the 3D Viewer to populate this library.</div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ marginTop: 24, padding: 16, borderRadius: 6, background: '#1a2035', border: '1px solid #334155' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+          Model Library <span style={{ fontSize: 11, fontWeight: 400, color: '#64748b' }}>({entries.length} cached)</span>
+        </div>
+        <button onClick={clearAll} style={{ padding: '3px 10px', fontSize: 10, borderRadius: 4, border: '1px solid #ef4444', background: 'none', color: '#ef4444', cursor: 'pointer' }}>
+          Clear All
+        </button>
+      </div>
+      <div style={{ fontSize: 11, color: '#475569', marginBottom: 10 }}>
+        These models are cached locally and don't require UE to reuse in the viewer or HTML export.
+      </div>
+      <div style={{ maxHeight: 200, overflowY: 'auto' }}>
+        {entries.map(function(e) {
+          var name = (e.uePath || e.glbPath || '').split('/').pop().split('\\').pop().replace(/\.glb$/i, '');
+          var age = e.usedAt ? timeAgo(new Date(e.usedAt).toISOString()) : '';
+          return (
+            <div key={e.uePath || e.glbPath} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '5px 0', borderBottom: '1px solid #1e293b' }}>
+              <span style={{ fontSize: 10, color: e.skinned ? '#f9a8d4' : '#93c5fd', background: e.skinned ? '#f9a8d422' : '#93c5fd22', borderRadius: 3, padding: '1px 5px', fontWeight: 700 }}>
+                {e.skinned ? 'SKIN' : 'STATIC'}
+              </span>
+              <span style={{ fontSize: 11, color: '#e2e8f0', fontFamily: 'monospace', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={e.uePath}>
+                {name}
+              </span>
+              {age && <span style={{ fontSize: 10, color: '#475569', whiteSpace: 'nowrap' }}>{age}</span>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
 var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) {
   var [local, setLocal] = useState(function() { return { ...config }; });
 
@@ -610,7 +803,9 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Project Paths</div>
       {row('UE Content Root', 'contentRoot', 'text', 'D:\\sun-dev\\Sundance\\Content', 'Folder containing your UE project Content directory (used for offline filesystem scan)')}
       {row('Video Exports Folder', 'videoExportsPath', 'text', 'D:\\AnimExports', 'Folder where .mp4 exports are saved or will be saved')}
-      {row('Prop Search Paths', 'propSearchPaths', 'text', '/Game/Gameplay/Stations,/Game/Art/Props/Stations', 'Comma-separated UE content paths to scan for static/skeletal mesh props')}
+      {row('GLB Cache Folder', 'glbCachePath', 'text', 'C:\\Temp\\LedgerGlbCache', 'Local folder where GLB files exported from UE are cached for the 3D Viewer')}
+      {row('Prop Search Paths', 'propSearchPaths', 'text', '/Game/Art/Props,/Game/Gameplay/Stations', 'Comma-separated UE content paths to scan for static/skeletal mesh props (chairs, benches, furniture, station layouts)')}
+      {row('Prop Type Map (JSON)', 'propTypeMap', 'text', '{}', 'Optional JSON map of ARK propType → exact UE path for auto-prop loading, e.g. {"Stairs":"/Game/Art/Props/SM_Stairs","Bench":"/Game/Gameplay/Stations/SM_Bench_FS"}')}
 
       <div style={{ fontSize: 13, fontWeight: 700, color: '#94a3b8', marginBottom: 12, marginTop: 24, textTransform: 'uppercase', letterSpacing: '0.08em' }}>ARK Category Filter</div>
       <div style={{ padding: 12, borderRadius: 6, background: '#1a2035', border: '1px solid #334155', marginBottom: 16 }}>
@@ -677,11 +872,15 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) 
         <div style={{ marginBottom: 12 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#f9a8d4', marginBottom: 4 }}>
             <span style={{ background: '#f9a8d422', border: '1px solid #f9a8d444', borderRadius: 4, padding: '1px 7px', fontSize: 10, fontWeight: 700 }}>♀ FEMALE</span>
-            Poppy Sweeting (F_MED_NRW)
+            Poppy Sweeting — AC_ or SK_ path
           </label>
           <input type="text" value={local.skeletonPathFemale || ''}
             onChange={function(e) { update('skeletonPathFemale', e.target.value); }}
+            placeholder="/Game/.../AC_PoppySweeting  or  /Game/.../SK_f_med_nrw_rig"
             style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #334155', background: '#0f172a', color: '#e2e8f0', fontSize: 12, boxSizing: 'border-box', fontFamily: 'monospace' }} />
+          <div style={{ fontSize: 10, color: '#64748b', marginTop: 3 }}>
+            AC_ paths auto-resolve body + clothing SMIC layers. SK_ paths load the bare rig directly.
+          </div>
         </div>
 
         {/* Male */}
@@ -710,6 +909,8 @@ var SettingsPanel = memo(function SettingsPanel({ config, onChange, defaults }) 
         1. UE → Edit → Plugins → search "Remote Control API" → Enable<br />
         2. UE console (backtick): <code style={{ background: '#0f172a', padding: '1px 4px', borderRadius: 3 }}>WebControl.StartServer</code>
       </div>
+
+      <ModelLibraryPanel />
     </div>
   );
 });
@@ -770,7 +971,14 @@ export default function AnimationViewerView() {
 
   // Sequence builder
   var [sequence, setSequence] = useState([]);
+  var [sequenceSocketLayout, setSequenceSocketLayout] = useState(null);
+  var [socketLayouts, setSocketLayouts] = useState([]);
+  var [behaviorUeData, setBehaviorUeData] = useState([]);
   var [seqPlaying, setSeqPlaying] = useState(false);
+  var [showSeqSocketPicker, setShowSeqSocketPicker] = useState(false);
+  var [showSocketDebug, setShowSocketDebug] = useState(false);
+  var [socketDebugData, setSocketDebugData] = useState(null); // { sockets, metadata, debug, appliedCount, error }
+  var [socketPreviewActive, setSocketPreviewActive] = useState(false);
   var [seqClips, setSeqClips] = useState([]); // active play-list (filtered clips with videoPath)
   var [seqCurrentClip, setSeqCurrentClip] = useState(null); // clip object currently playing
   var seqIndexRef = useRef(0);
@@ -783,6 +991,279 @@ export default function AnimationViewerView() {
   var [propSearch, setPropSearch] = useState('');
   var [showPropPicker, setShowPropPicker] = useState(false);
   var [pendingClipId, setPendingClipId] = useState(null);
+
+  // 3D Viewer
+  var [viewerReady, setViewerReady] = useState(false);
+  var [viewerTime, setViewerTime] = useState(0);
+  var [viewerDuration, setViewerDuration] = useState(0);
+  var [viewerPlaying, setViewerPlaying] = useState(false);
+  var [viewerTransformMode, setViewerTransformMode] = useState('translate');
+  var [viewerCharacter, setViewerCharacter] = useState(null);     // { name, path }
+  var [viewerAnims, setViewerAnims] = useState([]);               // [{ id, name, path, slot, duration, characterSlot? }]
+  var [viewerSlotCharPaths, setViewerSlotCharPaths] = useState({}); // { slotId: glbPath }
+  var [viewerProps3d, setViewerProps3d] = useState([]);           // [{ id, name, path }]
+  var [viewerSelectedProp, setViewerSelectedProp] = useState(null);
+  var [viewerRecording, setViewerRecording] = useState(false);
+  var [viewerGlbExporting, setViewerGlbExporting] = useState(false);
+  var [viewerGlbProgress, setViewerGlbProgress] = useState('');
+  var [viewerCharPathInput, setViewerCharPathInput] = useState('');
+  var [viewerCharResolving, setViewerCharResolving] = useState(false);
+  var [viewerCharOptions, setViewerCharOptions] = useState(null); // null | { meshes, warning }
+  var [viewerLoadedLayers, setViewerLoadedLayers] = useState([]); // [{ key, name, visible }]
+  var [viewerSkeletonVisible, setViewerSkeletonVisible] = useState(false);
+  var [viewerSkeletonReady, setViewerSkeletonReady] = useState(false);
+  var [viewerCharSelected, setViewerCharSelected] = useState(false);
+  var [viewerSelectedSlot, setViewerSelectedSlot] = useState(null);
+  var [skinningReport, setSkinningReport] = useState(null);
+  var [skinningReportOpen, setSkinningReportOpen] = useState(false);
+  var [frozenTpose, setFrozenTpose] = useState(false);
+  var [animTrackReport, setAnimTrackReport] = useState(null);
+  var [skinningDisabled, setSkinningDisabled] = useState(false);
+  var [vanillaMode, setVanillaMode] = useState(false);
+  var [vanillaDiag, setVanillaDiag] = useState(null);
+  var [skinningDebugReports, setSkinningDebugReports] = useState([]);
+  var viewerMsgRef = useRef(null); // { send(msg) } set by ThreeViewer
+
+  function viewerSend(msg) {
+    if (viewerMsgRef.current) {
+      viewerMsgRef.current.send(msg);
+    } else {
+      console.warn('[viewerSend] DROPPED message — viewer iframe not mounted:', msg.type);
+    }
+  }
+
+  /** Convert a Windows file-system path to a UE /Game/... content path.
+   *  e.g. D:\sun-dev\Sundance\Content\RiggedObjects\Foo\Bar.uasset → /Game/RiggedObjects/Foo/Bar */
+  function fsPathToUePath(raw) {
+    var p = (raw || '').trim().replace(/\\/g, '/');
+    // Strip .uasset or .umap extension
+    p = p.replace(/\.(uasset|umap)$/i, '');
+    // Find the Content/ segment
+    var idx = p.toLowerCase().indexOf('/content/');
+    if (idx !== -1) {
+      p = '/Game' + p.slice(idx + '/content'.length);
+    }
+    return p;
+  }
+
+  /**
+   * Returns the expected local GLB path for a given UE asset path + cache dir
+   * (mirrors the Python naming: last path segment + .glb).
+   */
+  // Cache version: bump when export options change so old cached files are never reused.
+  var GLB_CACHE_VER = 'v24'; // v24: stripped skinning mods from autoFrameRoot/applyStoredTransform, removed Pass 5, fixed T-pose, explicit skin weight export
+
+  function glbCachePath(uePath, cacheDir, skinned) {
+    var assetName = uePath.split('/').pop().split('.')[0];
+    var suffix = skinned ? '_sk' : '';
+    var sep = cacheDir.includes('/') ? '/' : '\\';
+    return cacheDir.replace(/[/\\]$/, '') + sep + assetName + '_' + GLB_CACHE_VER + suffix + '.glb';
+  }
+
+  function fbxCachePath(uePath, cacheDir) {
+    var assetName = uePath.split('/').pop().split('.')[0];
+    var sep = cacheDir.includes('/') ? '/' : '\\';
+    return cacheDir.replace(/[/\\]$/, '') + sep + assetName + '_' + GLB_CACHE_VER + '.fbx';
+  }
+
+  /**
+   * Check whether a cached GLB already exists for this UE path.
+   * Returns the local file path if found, null otherwise.
+   */
+  async function checkGlbCache(uePath, cacheDir, skinned) {
+    try {
+      var p = glbCachePath(uePath, cacheDir, skinned);
+      var exists = await window.appAPI.tauriInvoke('marketplace_path_exists', { path: p });
+      return exists ? p : null;
+    } catch { return null; }
+  }
+
+  /**
+   * Check whether a cached FBX already exists for this UE path.
+   * Returns the local file path if found, null otherwise.
+   */
+  async function checkFbxCache(uePath, cacheDir) {
+    try {
+      var p = fbxCachePath(uePath, cacheDir);
+      var exists = await window.appAPI.tauriInvoke('marketplace_path_exists', { path: p });
+      return exists ? p : null;
+    } catch { return null; }
+  }
+
+  /** Load a single SkeletalMesh as the primary character (clears previous layers).
+   *  Exports via FBX (cluster-based skinning — no MetaHuman bone-sentinel issues). */
+  async function loadCharacterMeshPath(uePath, layerKey, charName) {
+    var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+    setViewerGlbExporting(true);
+    var cleanPath = uePath.split('.')[0];
+    var name = charName || cleanPath.split('/').pop();
+    var isLayer = !!layerKey && layerKey !== 'body';
+    setViewerGlbProgress((isLayer ? 'Loading layer (' + layerKey + ')…' : 'Loading character…'));
+    try {
+      // Export as GLTF/GLB with skinning enabled.
+      // GLB and GLB animations share the same coordinate system (Y-up, metre scale),
+      // so animation tracks drive bone LOCAL positions without any scale/axis mismatch.
+      // FBX was tried but is fundamentally incompatible: FBX bone local positions are in
+      // Z-up cm space while GLB animation tracks are Y-up metre values — the mismatch
+      // causes bones to teleport every frame (the "blob" effect).
+      var outPath = await exportOneLayer(cleanPath, cacheDir, /*skinned=*/true,
+        isLayer ? '(' + layerKey + ')' : '');
+      if (!outPath) throw new Error('GLB export failed');
+      setViewerGlbProgress('Loading into viewer…');
+      var buf = await readFileAsArrayBuffer(outPath);
+      if (isLayer) {
+        viewerSend({ type: 'LOAD_CHARACTER_LAYER', layerKey: layerKey, name: name, arrayBuffer: buf, format: 'glb' });
+        showToast('Layer loaded: ' + name + ' (' + layerKey + ')', 'ok');
+      } else {
+        viewerSend({ type: 'LOAD_CHARACTER', name: name, arrayBuffer: buf, format: 'glb' });
+        setViewerCharacter({ name: name, path: outPath });
+        setViewerCharOptions(null);
+        showToast('Character loaded: ' + name, 'ok');
+      }
+    } catch (e) {
+      showToast('Character load failed: ' + e.message, 'warn');
+    } finally {
+      setViewerGlbExporting(false);
+      setViewerGlbProgress('');
+    }
+  }
+
+  /**
+   * Helper: export a single UE asset path as GLB and return the local file path.
+   * Returns null if the export fails.
+   */
+  async function exportOneLayer(cleanPath, cacheDir, skinned, progressPrefix) {
+    // Check disk cache first (fast — no UE needed)
+    var cachedPath = await checkGlbCache(cleanPath, cacheDir, skinned);
+    if (cachedPath) {
+      modelCachePut(cleanPath, cachedPath, { skinned: !!skinned, source: 'disk-cache' });
+      return cachedPath;
+    }
+    // Check model registry for a previously exported path that still exists
+    var cached = modelCacheGet(cleanPath);
+    if (cached && cached.glbPath) {
+      var stillExists = false;
+      try { stillExists = await window.appAPI.tauriInvoke('marketplace_path_exists', { path: cached.glbPath }); } catch(e) {}
+      if (stillExists) {
+        modelCachePut(cleanPath, cached.glbPath, { skinned: !!skinned, source: 'model-registry' });
+        return cached.glbPath;
+      }
+    }
+    // Export from UE
+    if (progressPrefix) setViewerGlbProgress(progressPrefix + ' Exporting…');
+    var result = await bridgeRef.current.exportGlb([cleanPath], cacheDir, { skinned: !!skinned });
+    var exp = result && result.exports && result.exports[0];
+    if (!exp || !exp.ok) return null;
+    var outPath = exp.out;
+    var cacheName = glbCachePath(cleanPath, cacheDir, skinned);
+    if (outPath !== cacheName) {
+      try { await window.appAPI.tauriInvoke('run_powershell', { script: 'Move-Item -LiteralPath "' + outPath.replace(/"/g, '`"') + '" -Destination "' + cacheName.replace(/"/g, '`"') + '" -Force' }); outPath = cacheName; } catch(e) {}
+    }
+    modelCachePut(cleanPath, outPath, { skinned: !!skinned, source: 'ue-export', exportedAt: Date.now() });
+    return outPath;
+  }
+
+  /**
+   * Helper: export a single UE SkeletalMesh as FBX and return the local file path.
+   * FBX uses cluster-based skinning — no MetaHuman bone-sentinel issues.
+   * Returns null if the export fails.
+   */
+  async function exportOneFbxLayer(cleanPath, cacheDir, progressPrefix) {
+    var cachedPath = await checkFbxCache(cleanPath, cacheDir);
+    if (cachedPath) return cachedPath;
+    if (progressPrefix) setViewerGlbProgress(progressPrefix + ' Exporting FBX…');
+    var result = await bridgeRef.current.exportFbx([cleanPath], cacheDir);
+    var exp = result && result.exports && result.exports[0];
+    if (!exp || !exp.ok) return null;
+    var outPath = exp.out;
+    var cacheName = fbxCachePath(cleanPath, cacheDir);
+    if (outPath !== cacheName) {
+      try { await window.appAPI.tauriInvoke('run_powershell', { script: 'Move-Item -LiteralPath "' + outPath.replace(/"/g, '`"') + '" -Destination "' + cacheName.replace(/"/g, '`"') + '" -Force' }); outPath = cacheName; } catch(e) {}
+    }
+    return outPath;
+  }
+
+  /**
+   * Export all mesh layers from a resolved character and load them sequentially.
+   *
+   * All meshes are exported SKINNED so they carry SKEL_Metahuman_Body (or
+   * whatever skeleton the character references) and can be driven by
+   * AnimationMixer.  The first mesh is loaded as LOAD_CHARACTER (provides
+   * the master skeleton); subsequent meshes are LOAD_CHARACTER_LAYER
+   * (retargeted to the master skeleton's shared bone objects).
+   *
+   * MetaHuman -1/65535 bone-index sentinels are handled by Passes 4 + 6
+   * in ThreeViewer's applyCharacterPasses pipeline.
+   */
+  async function loadAllCharacterLayers(meshes, charLabel) {
+    var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+    var firstName = charLabel || (meshes[0] && meshes[0].name) || 'Character';
+    setViewerGlbExporting(true);
+    setViewerCharOptions(null);
+
+    var totalSteps = meshes.length;
+    var primaryLoaded = false;
+
+    for (var i = 0; i < meshes.length; i++) {
+      var m = meshes[i];
+      var cleanPath = (m.path || '').split('.')[0];
+      var layerKey = m.layer || 'layer_' + i;
+      setViewerGlbProgress('(' + (i + 1) + '/' + totalSteps + ') ' + m.name + '…');
+      try {
+        var outPath = await exportOneFbxLayer(cleanPath, cacheDir, '(' + (i + 1) + '/' + totalSteps + ')');
+        if (!outPath) {
+          showToast('Skip (FBX export failed): ' + m.name, 'warn');
+          continue;
+        }
+        var buf = await readFileAsArrayBuffer(outPath);
+        if (!primaryLoaded) {
+          viewerSend({ type: 'LOAD_CHARACTER', name: firstName, arrayBuffer: buf, format: 'fbx' });
+          setViewerCharacter({ name: firstName + ' (' + meshes.length + ' layers)', path: outPath });
+          primaryLoaded = true;
+        } else {
+          viewerSend({ type: 'LOAD_CHARACTER_LAYER', layerKey: layerKey, name: m.name, arrayBuffer: buf, format: 'fbx' });
+        }
+      } catch (e) {
+        showToast('Layer export error (' + m.name + '): ' + e.message, 'warn');
+      }
+    }
+    setViewerGlbExporting(false);
+    setViewerGlbProgress('');
+    if (primaryLoaded) showToast('Loaded ' + meshes.length + ' FBX layer(s) for ' + firstName, 'ok');
+  }
+
+  /** Resolve a pasted path (file path or UE path) to mesh options, then load. */
+  async function handleResolveCharacterPath() {
+    var raw = viewerCharPathInput.trim();
+    if (!raw) return;
+    var uePath = raw.includes('\\') || raw.toLowerCase().includes('/content/') ? fsPathToUePath(raw) : raw;
+    var baseName = uePath.split('/').pop().split('.')[0];
+    var looksLikeMesh = /^SK_/i.test(baseName) || /^sm_/i.test(baseName);
+    if (looksLikeMesh) {
+      await loadCharacterMeshPath(uePath, 'body');
+      return;
+    }
+    setViewerCharResolving(true);
+    setViewerCharOptions(null);
+    try {
+      var res = await bridgeRef.current.resolveCharacterAsset(uePath);
+      var meshes = (res && res.meshes) || [];
+      if (meshes.length === 0) {
+        var warn = (res && res.warning) || 'No SkeletalMesh found for: ' + uePath;
+        showToast(warn, 'warn');
+        setViewerCharOptions(res || { meshes: [], warning: warn });
+      } else if (meshes.length === 1) {
+        await loadCharacterMeshPath(meshes[0].path, meshes[0].layer || 'body', meshes[0].name);
+      } else {
+        // Multiple meshes — show them grouped by layer with "Load All" option
+        setViewerCharOptions(res);
+      }
+    } catch (e) {
+      showToast('Resolve failed: ' + e.message, 'warn');
+    } finally {
+      setViewerCharResolving(false);
+    }
+  }
 
   // Export
   var [exportQueue, setExportQueue] = useState([]);
@@ -836,6 +1317,102 @@ export default function AnimationViewerView() {
     var raw = localStorage.getItem(SCAN_CACHE_KEY) || '';
     setCacheSize(Math.round(raw.length / 1024));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // -------------------------------------------------------------------------
+  // Listen for viewer iframe messages (ANIMATION_LOADED duration updates)
+  // -------------------------------------------------------------------------
+  useEffect(function() {
+    function onMsg(evt) {
+      var msg = evt.data;
+      if (!msg || !msg.type) return;
+      if (msg.type === 'ANIMATION_LOADED' && msg.id && msg.duration > 0) {
+        setViewerAnims(function(prev) {
+          return prev.map(function(a) {
+            return a.id === msg.id ? { ...a, duration: msg.duration } : a;
+          });
+        });
+      }
+      if (msg.type === 'CHARACTER_LOADED' && msg.name) {
+        setViewerLoadedLayers([{ key: 'body', name: msg.name, visible: true }]);
+      }
+      if (msg.type === 'LAYER_LOADED' && msg.layerKey) {
+        setViewerLoadedLayers(function(prev) {
+          var exists = prev.some(function(l) { return l.key === msg.layerKey; });
+          if (exists) return prev.map(function(l) {
+            return l.key === msg.layerKey ? { key: msg.layerKey, name: msg.name, visible: true } : l;
+          });
+          return prev.concat({ key: msg.layerKey, name: msg.name, visible: true });
+        });
+      }
+      if (msg.type === 'LAYER_TOGGLED' && msg.layerKey != null) {
+        setViewerLoadedLayers(function(prev) {
+          return prev.map(function(l) {
+            return l.key === msg.layerKey ? { ...l, visible: msg.visible } : l;
+          });
+        });
+      }
+      if (msg.type === 'SKELETON_READY') {
+        setViewerSkeletonReady(true);
+        setViewerSkeletonVisible(false);
+      }
+      if (msg.type === 'SKELETON_TOGGLED') {
+        setViewerSkeletonVisible(msg.visible);
+      }
+      if (msg.type === 'CHARACTER_SELECTED') {
+        setViewerCharSelected(true);
+        setViewerSelectedSlot(null);
+      }
+      if (msg.type === 'SLOT_SELECTED') {
+        setViewerCharSelected(true);
+        setViewerSelectedSlot(msg.slotId);
+      }
+      if (msg.type === 'SLOT_DESELECTED' || msg.type === 'ALL_DESELECTED') {
+        setViewerCharSelected(false);
+        setViewerSelectedSlot(null);
+      }
+      if (msg.type === 'SKINNING_REPORT') {
+        setSkinningReport(msg.report);
+        setSkinningReportOpen(true);
+      }
+      if (msg.type === 'MESH_TOGGLED') {
+        setSkinningReport(function(prev) {
+          if (!prev || !prev.meshes) return prev;
+          return { ...prev, meshes: prev.meshes.map(function(m) {
+            return m.index === msg.mesh.index ? { ...m, visible: msg.mesh.visible } : m;
+          })};
+        });
+      }
+      if (msg.type === 'TPOSE_FROZEN') {
+        setFrozenTpose(msg.enabled);
+      }
+      if (msg.type === 'ANIM_TRACK_REPORT') {
+        setAnimTrackReport(msg.report);
+      }
+      if (msg.type === 'SKINNING_TOGGLED') {
+        setSkinningDisabled(msg.disabled);
+      }
+      if (msg.type === 'VANILLA_MODE_SET') {
+        setVanillaMode(msg.enabled);
+      }
+      if (msg.type === 'VANILLA_DIAG') {
+        setVanillaDiag(msg);
+      }
+      if (msg.type === 'SOCKET_LAYOUT_APPLIED') {
+        console.log('[AnimViewer] Socket layout applied to ' + msg.count + ' character(s)');
+        setSocketDebugData(function(prev) { return prev ? Object.assign({}, prev, { appliedCount: msg.count }) : { appliedCount: msg.count }; });
+        addDebugEntry('SOCKET_LAYOUT_APPLIED', null, { count: msg.count }, null);
+      }
+      if (msg.type === 'SOCKET_PREVIEW_MARKERS') {
+        console.log('[AnimViewer] Socket preview markers placed:', msg.count);
+        setSocketPreviewActive(msg.count > 0);
+      }
+      if (msg.type === 'SKINNING_DEBUG') {
+        setSkinningDebugReports(function(prev) { return prev.concat([msg.report]); });
+      }
+    }
+    window.addEventListener('message', onMsg);
+    return function() { window.removeEventListener('message', onMsg); };
+  }, []);
 
   // -------------------------------------------------------------------------
   // Scan
@@ -899,35 +1476,18 @@ export default function AnimationViewerView() {
           var categoryPath = config.arkCategoryPath || CONFIG_DEFAULTS.arkCategoryPath;
           var arkFilesPath = config.arkFilesUEPath  || CONFIG_DEFAULTS.arkFilesUEPath;
 
-          // Use the file-based path: Python writes to disk, we read it back
-          var rawResp = null;
+          // Use the class method which internally calls PY + executePythonJson
+          // (avoids cross-module PY import that Sucrase sandbox can't resolve)
           var parseError = null;
           var ueArkData = null;
           try {
-            var { PY } = await import('./ueRemoteBridge.js');
-            var outPath = UERemoteBridge.tempFilePath(config.contentRoot || 'C:\\Temp');
             bridgeRef.current.setContentRoot(config.contentRoot || '');
-
-            var script = PY.getArksByCategory(categoryPath, arkFilesPath);
-            rawResp = await bridgeRef.current.executePython(
-              script + '\ntry:\n    with open(\'' + outPath.replace(/\\/g, '\\\\') + '\', \'w\', encoding=\'utf-8\') as _f:\n        _f.write(_result if isinstance(_result, str) else str(_result))\nexcept Exception as _e:\n    pass'
-            );
-
-            // Read result file via tauriInvoke('read_text_file') — the correct
-            // Rust command exposed to extensions via window.appAPI.tauriInvoke.
-            var text = '';
-            if (window.appAPI.tauriInvoke) {
-              text = await window.appAPI.tauriInvoke('marketplace_read_text_file', { path: outPath });
-            } else if (window.appAPI.readLocalFileBase64) {
-              var b64 = await window.appAPI.readLocalFileBase64(outPath);
-              if (b64) text = atob(b64);
-            }
-            if (text && text.trim()) ueArkData = JSON.parse(text.trim());
+            ueArkData = await bridgeRef.current.getArksByCategory(categoryPath, arkFilesPath);
           } catch (pe) {
             parseError = String(pe.message || pe);
           }
 
-          addDebugEntry('getArksByCategory (file)', rawResp, ueArkData, parseError);
+          addDebugEntry('getArksByCategory', null, ueArkData, parseError);
           setShowDebug(true);
 
           if (Array.isArray(ueArkData) && ueArkData.length > 0) {
@@ -936,9 +1496,33 @@ export default function AnimationViewerView() {
             var resolvedMap = {};
             for (var ark of result.arks) { if (ark.ueResolved) resolvedMap[ark.id] = true; }
             setUeResolvedArks(resolvedMap);
+
+            // Fetch behavior tagged animations
+            try {
+              setScanProgress('Fetching behavior tagged animations…');
+              var behData = await bridgeRef.current.getBehaviorTaggedAnims(arkFilesPath);
+              addDebugEntry('getBehaviorTaggedAnims', null, behData, null);
+              if (Array.isArray(behData) && behData.length > 0) {
+                applyBehaviorTaggedAnims(result.arks, result.behaviors || [], behData);
+                setBehaviorUeData(behData);
+              }
+            } catch (behErr) {
+              console.warn('[AnimViewer] Behavior fetch failed (non-fatal):', behErr);
+              addDebugEntry('getBehaviorTaggedAnims ERROR', null, null, String(behErr.message || behErr));
+            }
+
+            // Fetch socket layouts
+            try {
+              setScanProgress('Fetching socket layouts…');
+              var slData = await bridgeRef.current.listSocketLayouts();
+              if (Array.isArray(slData)) setSocketLayouts(slData);
+              addDebugEntry('listSocketLayouts', null, slData, null);
+            } catch (slErr) {
+              console.warn('[AnimViewer] Socket layouts fetch failed (non-fatal):', slErr);
+            }
+
             var enrichedArks = [...result.arks];
-            setScanResult({ ...result, arks: enrichedArks });
-            // Re-persist with the UE-enriched data so the cache includes connections.
+            setScanResult({ ...result, arks: enrichedArks, behaviorMap: result.behaviorMap || buildBehaviorMap(result.behaviors) });
             var enrichedResult = { ...result, arks: enrichedArks };
             saveScanCache(enrichedResult, videoMap, resolvedMap, config.contentRoot);
             var _rawUE = localStorage.getItem(SCAN_CACHE_KEY) || '';
@@ -1111,10 +1695,9 @@ export default function AnimationViewerView() {
 
     // Test 4: COMPREHENSIVE ARK property inspection — probes 30+ property names
     // to find the correct connection property name for this project's Data Asset class.
-    var { PY } = await import('./ueRemoteBridge.js');
     await runDebugScript(
       'ARK property inspection (find connections field)',
-      PY.inspectArkProperties(arkPath)
+      UERemoteBridge.PY.inspectArkProperties(arkPath)
     );
 
     // Test 5: DEEP INSPECT the first ArkEditorConnection struct using dir().
@@ -1122,7 +1705,7 @@ export default function AnimationViewerView() {
     // getArksByCategory. Run this when connections are found but all show 0 anims.
     await runDebugScript(
       'ArkEditorConnection props via dir() — slot & anim field names',
-      PY.inspectConnectionProperties(arkPath)
+      UERemoteBridge.PY.inspectConnectionProperties(arkPath)
     );
   }
 
@@ -1134,10 +1717,9 @@ export default function AnimationViewerView() {
     if (bridge.isConnected) { bridge.disconnect(); return; }
     setUeStatus('connecting');
     var ok = await bridge.connect();
-    if (ok && scanResult) {
-      var ueData = await bridge.listAnimationsFromUE();
-      if (Array.isArray(ueData)) setUeAssets(ueData);
-      if (config.autoFetchParentage) await fetchAllParentage(scanResult);
+    if (!ok) return;
+    if (config.contentRoot) {
+      handleScan();
     }
   }
 
@@ -1167,21 +1749,59 @@ export default function AnimationViewerView() {
   // -------------------------------------------------------------------------
   // Add to sequence
   // -------------------------------------------------------------------------
-  function handleAddToSequence(anm, ark) {
-    setSequence(function(prev) {
-      return [...prev, {
-        clipId: Date.now() + Math.random(),
-        animRaw: anm.raw,
-        animLabel: anm.label,
-        arkName: ark.name,
-        behaviorName: ark.behaviorName,
-        sitType: ark.sitType,
+  function _detectPhase(anm) {
+    if (anm._phase) return anm._phase;
+    var raw = anm.raw || '';
+    if (/_TrIn_|_Tr_Base2Sit_|_TransitionIn_/i.test(raw)) return 'transition_in';
+    if (/_TrOut_|_Tr_Sit2Base_|_TransitionOut_/i.test(raw)) return 'transition_out';
+    if (/_Enter_|_F_anm_.*_Forward/i.test(raw)) return 'enter';
+    if (/_Exit_|_B_anm_.*_Forward/i.test(raw)) return 'exit';
+    if (_isEnterAnim(anm)) return 'enter';
+    if (_isExitAnim(anm)) return 'exit';
+    if (_isTransitionInAnim(anm)) return 'transition_in';
+    if (_isTransitionOutAnim(anm)) return 'transition_out';
+    if (/_1SH_|_OneShot_/i.test(raw)) return 'idle';
+    if (/_ATT_|_Attentive_/i.test(raw)) return 'idle';
+    if (anm.behaviorTags && anm.behaviorTags.phase) return anm.behaviorTags.phase;
+    if (anm.isTransition) return 'transition';
+    return 'idle';
+  }
+
+  function buildSequenceClipObject(anm, ark, overrides) {
+    var actorIdx = extractActorIndex(anm.raw || '', anm.slot);
+    var phase = anm._phase || _detectPhase(anm);
+    var defaults = {
+      clipId: Date.now() + Math.random(),
+      animRaw: anm.raw,
+      animLabel: anm.label,
+      arkName: ark.name,
+      behaviorName: ark.behaviorName,
+      sitType: ark.sitType || ark.stationType,
+      slotConfig: ark.slotConfig,
+      filePath: anm.filePath,
+      uePath: anm.uePath || null,
+      videoPath: videoMap[anm.raw]?.path || null,
+      characterSlot: actorIdx,
+      phaseType: phase,
+      characterLabel: ark.characterTag ? ark.characterTag : ('Actor ' + (actorIdx + 1)),
+      arkTags: {
+        sitType: ark.sitType || ark.stationType,
         slotConfig: ark.slotConfig,
-        filePath: anm.filePath,
-        uePath: anm.uePath || null,
-        videoPath: videoMap[anm.raw]?.path || null,
-      }];
-    });
+        propType: ark.propType || '',
+        characterTag: ark.characterTag || '',
+        gender: ark.gender || '',
+        behaviorName: ark.behaviorName || '',
+        category: ark.category || '',
+        score: ark.score || null,
+      },
+    };
+    return Object.assign(defaults, overrides || {});
+  }
+
+  function handleAddToSequence(anm, ark, overrides) {
+    var clip = buildSequenceClipObject(anm, ark, overrides);
+    setSequence(function(prev) { return [...prev, clip]; });
+    return clip;
   }
 
   function handleAddAllToSequence(ark) {
@@ -1190,23 +1810,622 @@ export default function AnimationViewerView() {
       showToast('No animations loaded for ' + (ark.behaviorName || ark.name) + '. Run UE Debug → "ARK property inspection" to find the connection field.', 'warn');
       return;
     }
-    var toAdd = anims.map(function(anm) {
-      return {
-        clipId: Date.now() + Math.random(),
-        animRaw: anm.raw,
-        animLabel: anm.label,
-        arkName: ark.name,
-        behaviorName: ark.behaviorName,
-        sitType: ark.sitType,
-        slotConfig: ark.slotConfig,
-        filePath: anm.filePath,
-        uePath: anm.uePath || null,
-        videoPath: videoMap[anm.raw]?.path || null,
-      };
-    });
+    var toAdd = anims.map(function(anm) { return buildSequenceClipObject(anm, ark); });
     setSequence(function(prev) { return [...prev, ...toAdd]; });
     showToast('Added ' + toAdd.length + ' animation' + (toAdd.length !== 1 ? 's' : '') + ' to sequence.', 'ok');
     setTab('sequence');
+  }
+
+  function handleAddArkToSequence(ark) {
+    // Prefer behavior-driven sequence when behavior data is available
+    if (ark.linkedDa || (behaviorUeData && behaviorUeData.length > 0)) {
+      return handleAddBehaviorToSequence(ark);
+    }
+    var resolved = resolveParentTransitions(ark, scanResult ? (scanResult.behaviorMap || buildBehaviorMap(scanResult.behaviors)) : null);
+    var enters2 = resolved.enters || [];
+    var trIn2 = resolved.transitionsIn || [];
+    var idles2 = resolved.idles || [];
+    var trOut2 = resolved.transitionsOut || [];
+    var exits2 = resolved.exits || [];
+
+    if (enters2.length === 0 && trIn2.length === 0 && idles2.length === 0 && trOut2.length === 0 && exits2.length === 0) {
+      showToast('No animations found for ' + (ark.behaviorName || ark.name), 'warn');
+      return;
+    }
+
+    var PHASE_ORDER_FB = { enter: 0, transition_in: 1, idle: 2, transition_out: 3, exit: 4 };
+    var allAnims2 = [];
+    enters2.forEach(function(a) { allAnims2.push(Object.assign({}, a, { _phase: 'enter' })); });
+    trIn2.forEach(function(a) { allAnims2.push(Object.assign({}, a, { _phase: 'transition_in' })); });
+    idles2.forEach(function(a) { allAnims2.push(Object.assign({}, a, { _phase: _detectPhase(a) })); });
+    trOut2.forEach(function(a) { allAnims2.push(Object.assign({}, a, { _phase: 'transition_out' })); });
+    exits2.forEach(function(a) { allAnims2.push(Object.assign({}, a, { _phase: 'exit' })); });
+    var byActor = groupAnimsByActor(allAnims2);
+
+    var totalAdded = 0;
+    var newClips = [];
+    Object.keys(byActor).sort().forEach(function(actorKey) {
+      var actorAnims = byActor[actorKey];
+      actorAnims.sort(function(a, b) { return (PHASE_ORDER_FB[a._phase] != null ? PHASE_ORDER_FB[a._phase] : 2.5) - (PHASE_ORDER_FB[b._phase] != null ? PHASE_ORDER_FB[b._phase] : 2.5); });
+
+      actorAnims.forEach(function(anm) {
+        var clip = buildSequenceClipObject(anm, ark);
+        clip.clipId = Date.now() + Math.random() + totalAdded;
+        if (!anm.label || anm.label === anm._phase) clip.animLabel = anm.label || anm._phase;
+        newClips.push(clip);
+        totalAdded++;
+      });
+    });
+
+    setSequence(function(prev) { return [...prev, ...newClips]; });
+    var ps2 = [];
+    if (enters2.length) ps2.push(enters2.length + ' enter');
+    if (trIn2.length) ps2.push(trIn2.length + ' tr-in');
+    if (idles2.length) ps2.push(idles2.length + ' idle');
+    if (trOut2.length) ps2.push(trOut2.length + ' tr-out');
+    if (exits2.length) ps2.push(exits2.length + ' exit');
+    showToast('Added ' + totalAdded + ' clip' + (totalAdded !== 1 ? 's' : '') + ' (' + ps2.join(', ') + ') across ' + Object.keys(byActor).length + ' actor' + (Object.keys(byActor).length !== 1 ? 's' : '') + '.', 'ok');
+    setTab('sequence');
+  }
+
+  // -------------------------------------------------------------------------
+  // Behavior-based sequence building (Enter → TrIn → Idle → TrOut → Exit)
+  // -------------------------------------------------------------------------
+
+  function _normalizeStationType(st) {
+    if (!st) return '';
+    var s = st.toLowerCase().replace(/[_\s-]/g, '');
+    if (s === 'freestanding' || s === 'freestand') return 'stand';
+    if (s === 'sitnormal') return 'sit';
+    return s;
+  }
+
+  function _generateFallbackSockets(meta, slotCount) {
+    var n = (meta && meta.slotCount) || slotCount || 1;
+    if (n < 1) n = 1;
+    var sitType = (meta && meta.sitType) || '';
+    var propType = (meta && meta.propType) || '';
+    var sockets = [];
+
+    var isSitting = /sit/i.test(sitType);
+    var isBench = /bench|couch|log|windowbench/i.test(propType);
+    var isChair = /chair|armchair|stool|throne/i.test(propType);
+
+    var spacing = 80;
+    if (isBench) spacing = 60;
+    if (isChair) spacing = 100;
+    if (n >= 3) spacing = 70;
+
+    for (var si = 0; si < n; si++) {
+      var offset = (si - (n - 1) / 2) * spacing;
+      var facingYaw = 0;
+      if (n === 2) facingYaw = si === 0 ? 15 : -15;
+      if (n >= 3) facingYaw = (si / (n - 1) - 0.5) * 30;
+
+      sockets.push({
+        slotId: si,
+        socketName: 'Generated_Slot_' + si,
+        position: { x: offset, y: 0, z: 0 },
+        rotation: { pitch: 0, yaw: facingYaw, roll: 0 },
+        generated: true,
+      });
+    }
+    return sockets;
+  }
+
+  // -------------------------------------------------------------------------
+  // Socket debugging helpers
+  // -------------------------------------------------------------------------
+
+  function _fmtNum(v) {
+    if (v == null || isNaN(v)) return '—';
+    return Number(v).toFixed(2);
+  }
+
+  function _inferSlotCountFromName(name) {
+    if (!name) return null;
+    var m = name.match(/(\d+)\s*[sp]/i);
+    return m ? parseInt(m[1], 10) : null;
+  }
+
+  function _inferPropTypeFromName(name) {
+    if (!name) return null;
+    var cleaned = name.replace(/^SM_(PS|Station)_/i, '').replace(/_SocketsOnly$/i, '');
+    var parts = cleaned.split('_');
+    for (var i = 0; i < parts.length; i++) {
+      if (/^\d+[sp]$/i.test(parts[i])) continue;
+      if (/^(sit|stand|lean|kneel|sleep|prone)$/i.test(parts[i])) continue;
+      if (parts[i].length > 2) return parts[i];
+    }
+    return null;
+  }
+
+  function handleSocketTestRead() {
+    if (!sequenceSocketLayout || !sequenceSocketLayout.path) {
+      setSocketDebugData({ error: 'No socket layout selected', sockets: [], metadata: {} });
+      setShowSocketDebug(true);
+      return;
+    }
+    var bridge = bridgeRef.current;
+    if (!bridge) {
+      setSocketDebugData({ error: 'UE bridge not connected', sockets: [], metadata: {} });
+      setShowSocketDebug(true);
+      return;
+    }
+    var layoutName = sequenceSocketLayout.name || sequenceSocketLayout.path.split('/').pop() || '';
+    console.log('[SocketDebug] Reading socket layout:', sequenceSocketLayout.path, 'name:', layoutName);
+    setSocketDebugData({ loading: true, sockets: [], metadata: {} });
+    setShowSocketDebug(true);
+
+    var inferredSlots = _inferSlotCountFromName(layoutName) || (sequenceSocketLayout.slotConfig ? parseInt(sequenceSocketLayout.slotConfig) : null);
+    var inferredProp = _inferPropTypeFromName(layoutName) || sequenceSocketLayout.propType || null;
+    var inferredSit = sequenceSocketLayout.sitType || null;
+    console.log('[SocketDebug] Inferred from name — slots:', inferredSlots, 'prop:', inferredProp, 'sit:', inferredSit);
+
+    bridge.readSocketLayout(sequenceSocketLayout.path).then(function(result) {
+      console.log('[SocketDebug] Raw readSocketLayout result:', JSON.stringify(result, null, 2));
+      var sockets = (result && result.sockets) || [];
+      var metadata = (result && result.metadata) || {};
+      var debug = (result && result.debug) || [];
+
+      if (!metadata.slotCount && inferredSlots) metadata.slotCount = inferredSlots;
+      if (!metadata.propType && inferredProp) metadata.propType = inferredProp;
+      if (!metadata.sitType && inferredSit) metadata.sitType = inferredSit;
+
+      var slotCountForFallback = metadata.slotCount || inferredSlots || (sequence.length > 0 ? Math.max.apply(null, sequence.map(function(c) { return (c.characterSlot || 0) + 1; })) : 1);
+
+      if (sockets.length === 0) {
+        var fallbackSockets = _generateFallbackSockets(metadata, slotCountForFallback);
+        console.log('[SocketDebug] No UE sockets found, generated', fallbackSockets.length, 'fallback sockets (slotCount=' + slotCountForFallback + ')');
+        setSocketDebugData({
+          sockets: fallbackSockets,
+          metadata: metadata,
+          debug: debug,
+          source: 'fallback-generated',
+          assetType: result && result.assetType,
+          error: 'UE returned 0 sockets — using generated fallback with ' + slotCountForFallback + ' slot(s)',
+          appliedCount: null,
+          layoutName: layoutName,
+          inferred: { slots: inferredSlots, prop: inferredProp, sit: inferredSit },
+        });
+      } else {
+        console.log('[SocketDebug] Found', sockets.length, 'UE sockets');
+        setSocketDebugData({
+          sockets: sockets,
+          metadata: metadata,
+          debug: debug,
+          source: 'ue-native',
+          assetType: result && result.assetType,
+          error: null,
+          appliedCount: null,
+          layoutName: layoutName,
+          inferred: { slots: inferredSlots, prop: inferredProp, sit: inferredSit },
+        });
+      }
+      addDebugEntry('readSocketLayout', sequenceSocketLayout.path, result, sockets.length === 0 ? 'UE returned 0 sockets' : null);
+    }).catch(function(err) {
+      console.error('[SocketDebug] readSocketLayout failed:', err);
+      var slotCountOnError = inferredSlots || (sequence.length > 0 ? Math.max.apply(null, sequence.map(function(c) { return (c.characterSlot || 0) + 1; })) : 1);
+      var errorFallback = _generateFallbackSockets({ slotCount: slotCountOnError, propType: inferredProp, sitType: inferredSit }, slotCountOnError);
+      setSocketDebugData({
+        error: String(err.message || err),
+        sockets: errorFallback,
+        metadata: { slotCount: slotCountOnError, propType: inferredProp, sitType: inferredSit },
+        source: 'fallback-on-error',
+        layoutName: layoutName,
+        inferred: { slots: inferredSlots, prop: inferredProp, sit: inferredSit },
+      });
+      addDebugEntry('readSocketLayout ERROR', sequenceSocketLayout.path, null, String(err.message || err));
+    });
+  }
+
+  function handleSocketPreviewInViewer() {
+    if (!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0) {
+      showToast('No socket data to preview. Run "Test Read" first.', 'warn');
+      return;
+    }
+    console.log('[SocketDebug] Sending PREVIEW_SOCKET_MARKERS with', socketDebugData.sockets.length, 'sockets');
+    viewerSend({ type: 'PREVIEW_SOCKET_MARKERS', sockets: socketDebugData.sockets });
+    setSocketPreviewActive(true);
+  }
+
+  function handleSocketApplyToModel() {
+    if (!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0) {
+      showToast('No socket data to apply. Run "Test Read" first.', 'warn');
+      return;
+    }
+    console.log('[SocketDebug] Sending SET_SOCKET_LAYOUT with', socketDebugData.sockets.length, 'sockets');
+    viewerSend({ type: 'SET_SOCKET_LAYOUT', sockets: socketDebugData.sockets });
+  }
+
+  function handleClearSocketPreview() {
+    viewerSend({ type: 'CLEAR_SOCKET_MARKERS' });
+    setSocketPreviewActive(false);
+  }
+
+  function _normalizeSlotConfig(sc) {
+    if (!sc) return '';
+    var m = sc.match(/(\d+)\s*p/i);
+    return m ? m[1] + 'p' : sc.toLowerCase();
+  }
+
+  function _resolveSocketLayoutForArk(ark) {
+    if (!socketLayouts.length) return null;
+    var parsed = ark.parsed || {};
+    var arkSt = _normalizeStationType(parsed.stationType || ark.sitType || ark.stationType || '');
+    var arkSc = _normalizeSlotConfig(parsed.slotConfig || ark.slotConfig || '');
+    var arkPt = (parsed.propType || ark.propType || '').toLowerCase();
+    var arkBn = (parsed.behaviorName || ark.behaviorName || '').toLowerCase();
+    var arkName = (ark.name || '').toLowerCase();
+
+    if (!arkSt && !arkSc && !arkPt) return null;
+
+    var scored = [];
+    socketLayouts.forEach(function(sl) {
+      var slSt = _normalizeStationType(sl.sitType || '');
+      var slSc = _normalizeSlotConfig(sl.slotConfig || '');
+      var slPt = (sl.propType || '').toLowerCase();
+      var slName = (sl.name || '').toLowerCase();
+      var score = 0;
+      var reject = false;
+
+      if (arkSc && slSc) {
+        if (arkSc === slSc) score += 40;
+        else reject = true;
+      }
+
+      if (arkSt && slSt) {
+        if (arkSt === slSt) score += 35;
+        else if (arkSt.indexOf(slSt) >= 0 || slSt.indexOf(arkSt) >= 0) score += 15;
+        else reject = true;
+      } else if (arkSt && !slSt) {
+        score += 2;
+      }
+
+      if (arkPt && slPt) {
+        if (arkPt === slPt) score += 25;
+        else if (slName.indexOf(arkPt) >= 0) score += 10;
+      }
+
+      if (arkBn && slName.indexOf(arkBn) >= 0) score += 10;
+      if (arkName && slName.indexOf(arkName.replace(/^ark_station_/i, '').split('_')[0]) >= 0) score += 5;
+
+      if (!reject && score > 0) scored.push({ sl: sl, score: score });
+    });
+
+    scored.sort(function(a, b) { return b.score - a.score; });
+    return scored.length > 0 ? scored[0].sl : null;
+  }
+
+  function handleAddBehaviorToSequence(ark) {
+    var bm = scanResult ? (scanResult.behaviorMap || buildBehaviorMap(scanResult.behaviors)) : null;
+    var resolved = resolveParentTransitions(ark, bm);
+    var enters = resolved.enters || [];
+    var transitionsIn = resolved.transitionsIn || [];
+    var idles = resolved.idles || [];
+    var transitionsOut = resolved.transitionsOut || [];
+    var exits = resolved.exits || [];
+
+    // Gather all tagged entries from behavior data, filtering only SceneRig/VATPak
+    var allTagged = [];
+    var linkedBeh = null;
+    if (ark.linkedDa && bm && bm[ark.linkedDa]) {
+      linkedBeh = bm[ark.linkedDa];
+    }
+    // Fallback: try matching by ARK name in behavior arkRefs
+    if (!linkedBeh && bm) {
+      var behNames = Object.keys(bm);
+      for (var bi = 0; bi < behNames.length; bi++) {
+        var candidate = bm[behNames[bi]];
+        if (candidate && candidate.arks) {
+          for (var ai = 0; ai < candidate.arks.length; ai++) {
+            if (candidate.arks[ai] && candidate.arks[ai].name === ark.name) {
+              linkedBeh = candidate;
+              break;
+            }
+          }
+        }
+        if (linkedBeh) break;
+      }
+    }
+
+    if (linkedBeh && linkedBeh.taggedEntries) {
+      allTagged = linkedBeh.taggedEntries.filter(function(e) {
+        return !e.parsed.isSceneRig && !e.parsed.isVatpak;
+      });
+    }
+
+    var useTaggedFlow = allTagged.length > 0;
+    var taggedEnters = [];
+    var taggedExits = [];
+    var taggedByLane = {};
+
+    // Phase sequence order for sorting
+    var PHASE_ORDER = { enter: 0, transition_in: 1, idle: 2, transition_out: 3, exit: 4 };
+
+    if (useTaggedFlow) {
+      // Shared standing enter/exit (typically no gender/actorCount tag)
+      taggedEnters = allTagged.filter(function(e) { return e.parsed.phase === 'enter'; });
+      taggedExits = allTagged.filter(function(e) { return e.parsed.phase === 'exit'; });
+
+      // All per-actor entries: transition_in, idle, transition_out, PLUS any other phase
+      var perActor = allTagged.filter(function(e) {
+        return e.parsed.phase !== 'enter' && e.parsed.phase !== 'exit';
+      });
+
+      for (var entry of perActor) {
+        var ac = entry.parsed.actorCount || 1;
+        var g = entry.parsed.gender || 'default';
+        var laneKey = ac + '_' + g;
+        if (!taggedByLane[laneKey]) taggedByLane[laneKey] = { actorCount: ac, gender: g, trIn: [], idle: [], trOut: [], other: [] };
+        var ph = entry.parsed.phase;
+        if (!ph) {
+          ph = _detectPhase({ raw: entry.asset || '', _phase: null, behaviorTags: entry.parsed });
+        }
+        if (ph === 'transition_in') taggedByLane[laneKey].trIn.push(entry);
+        else if (ph === 'idle') taggedByLane[laneKey].idle.push(entry);
+        else if (ph === 'transition_out') taggedByLane[laneKey].trOut.push(entry);
+        else if (ph === 'enter') taggedEnters.push(entry);
+        else if (ph === 'exit') taggedExits.push(entry);
+        else taggedByLane[laneKey].other.push(entry);
+      }
+    }
+
+    if (!useTaggedFlow && enters.length === 0 && transitionsIn.length === 0 && idles.length === 0 && transitionsOut.length === 0 && exits.length === 0) {
+      showToast('No animations found for ' + (ark.behaviorName || ark.name) + '. Try connecting to UE to fetch behavior data.', 'warn');
+      return;
+    }
+
+    var newClips = [];
+    var clipCounter = 0;
+
+    var PHASE_LABEL_MAP = { enter: 'Enter', exit: 'Exit', transition_in: 'Transition In', transition_out: 'Transition Out', idle: 'Idle' };
+
+    function makeClip(anmOrEntry, phase, slotIdx, genderLabel) {
+      var isTaggedEntry = anmOrEntry.parsed !== undefined && anmOrEntry.asset !== undefined;
+      var anm = isTaggedEntry ? {
+        raw: anmOrEntry.asset,
+        label: PHASE_LABEL_MAP[phase] || phase,
+        uePath: anmOrEntry.path || null,
+        filePath: null,
+        slot: phase,
+        isTransition: phase !== 'idle',
+        _phase: phase,
+        behaviorTags: anmOrEntry.parsed,
+        behaviorTagsRaw: anmOrEntry.tags,
+      } : Object.assign({}, anmOrEntry, { _phase: phase });
+
+      var clip = buildSequenceClipObject(anm, ark);
+      clip.clipId = Date.now() + Math.random() + clipCounter;
+      clip.characterSlot = slotIdx;
+      clip.characterLabel = genderLabel || clip.characterLabel;
+      if (phase === 'enter' || phase === 'exit') clip.isSharedTransition = true;
+      if (anm.behaviorTags) {
+        clip.arkTags = Object.assign({}, clip.arkTags, {
+          actorCount: anm.behaviorTags.actorCount,
+          gender: anm.behaviorTags.gender === 'F' ? 'Female' : anm.behaviorTags.gender === 'M' ? 'Male' : clip.arkTags.gender,
+        });
+      }
+      clipCounter++;
+      return clip;
+    }
+
+    if (useTaggedFlow) {
+      var laneKeys = Object.keys(taggedByLane).sort();
+      if (laneKeys.length === 0) {
+        taggedEnters.forEach(function(e) { newClips.push(makeClip(e, 'enter', 0, 'Shared')); });
+        taggedExits.forEach(function(e) { newClips.push(makeClip(e, 'exit', 0, 'Shared')); });
+      } else {
+        var anyLaneHasTrOut = laneKeys.some(function(k) { return taggedByLane[k].trOut.length > 0; });
+        var anyLaneHasExit = taggedExits.length > 0;
+
+        laneKeys.forEach(function(lk, laneIdx) {
+          var lane = taggedByLane[lk];
+          var actorNum = laneIdx + 1;
+          var gLabel = lane.gender === 'F' ? 'Female Actor ' + actorNum
+            : lane.gender === 'M' ? 'Male Actor ' + actorNum
+            : 'Actor ' + actorNum;
+
+          var pickEnter = taggedEnters.length > 0 ? (taggedEnters.find(function(e) { return /_F_anm|_Forward/i.test(e.asset); }) || taggedEnters[0]) : null;
+          if (pickEnter) newClips.push(makeClip(pickEnter, 'enter', laneIdx, gLabel));
+
+          lane.trIn.forEach(function(e) { newClips.push(makeClip(e, 'transition_in', laneIdx, gLabel)); });
+
+          lane.idle.forEach(function(e) { newClips.push(makeClip(e, 'idle', laneIdx, gLabel)); });
+
+          lane.other.forEach(function(e) {
+            var otherPhase = e.parsed.phase || 'other';
+            newClips.push(makeClip(e, otherPhase, laneIdx, gLabel));
+          });
+
+          if (lane.trOut.length > 0) {
+            lane.trOut.forEach(function(e) { newClips.push(makeClip(e, 'transition_out', laneIdx, gLabel)); });
+          } else if (!anyLaneHasTrOut && transitionsOut.length > 0) {
+            transitionsOut.forEach(function(a) { newClips.push(makeClip(a, 'transition_out', laneIdx, gLabel)); });
+          }
+
+          if (anyLaneHasExit) {
+            var pickExit = taggedExits.find(function(e) { return /_F_anm|_Forward/i.test(e.asset); }) || taggedExits[0];
+            if (pickExit) newClips.push(makeClip(pickExit, 'exit', laneIdx, gLabel));
+          } else if (exits.length > 0) {
+            exits.forEach(function(a) { newClips.push(makeClip(a, 'exit', laneIdx, gLabel)); });
+          }
+        });
+      }
+    } else {
+      // Fallback: use resolveParentTransitions 5-bucket output
+      var allAnims = [];
+      enters.forEach(function(a) { allAnims.push(Object.assign({}, a, { _phase: 'enter' })); });
+      transitionsIn.forEach(function(a) { allAnims.push(Object.assign({}, a, { _phase: 'transition_in' })); });
+      idles.forEach(function(a) {
+        var detectedPhase = _detectPhase(a);
+        allAnims.push(Object.assign({}, a, { _phase: detectedPhase }));
+      });
+      transitionsOut.forEach(function(a) { allAnims.push(Object.assign({}, a, { _phase: 'transition_out' })); });
+      exits.forEach(function(a) { allAnims.push(Object.assign({}, a, { _phase: 'exit' })); });
+
+      var byActor = groupAnimsByActor(allAnims);
+      Object.keys(byActor).sort().forEach(function(actorKey) {
+        var actorAnims = byActor[actorKey];
+        actorAnims.sort(function(a, b) { return (PHASE_ORDER[a._phase] != null ? PHASE_ORDER[a._phase] : 2.5) - (PHASE_ORDER[b._phase] != null ? PHASE_ORDER[b._phase] : 2.5); });
+        actorAnims.forEach(function(anm) {
+          newClips.push(makeClip(anm, anm._phase, parseInt(actorKey, 10) || 0));
+        });
+      });
+    }
+
+    // Resolve socket layout — validate behavior's layout matches the ARK's station type
+    var sl = null;
+    if (linkedBeh && linkedBeh.socketLayout) {
+      var behSlName = linkedBeh.socketLayout.split('/').pop().toLowerCase();
+      var arkSt = ((ark.parsed || {}).stationType || '').toLowerCase();
+      // Only trust the behavior's socket layout if it matches the ARK's station type
+      if (!arkSt || behSlName.includes(arkSt)) {
+        sl = { path: linkedBeh.socketLayout, name: linkedBeh.socketLayout.split('/').pop() };
+      }
+    }
+    if (!sl) sl = _resolveSocketLayoutForArk(ark);
+    if (sl) setSequenceSocketLayout(sl);
+
+    setSequence(function(prev) { return [...prev, ...newClips]; });
+    var laneCount = useTaggedFlow ? Object.keys(taggedByLane).length : 1;
+    var phaseSummary = [];
+    if (useTaggedFlow) {
+      if (taggedEnters.length) phaseSummary.push(taggedEnters.length + ' enter');
+      var trInCount = 0, idleCount = 0, trOutCount = 0, otherCount = 0;
+      Object.values(taggedByLane).forEach(function(l) { trInCount += l.trIn.length; idleCount += l.idle.length; trOutCount += l.trOut.length; otherCount += (l.other || []).length; });
+      if (trInCount) phaseSummary.push(trInCount + ' tr-in');
+      if (idleCount) phaseSummary.push(idleCount + ' idle');
+      if (otherCount) phaseSummary.push(otherCount + ' other');
+      if (trOutCount) phaseSummary.push(trOutCount + ' tr-out');
+      if (taggedExits.length) phaseSummary.push(taggedExits.length + ' exit');
+    } else {
+      if (enters.length) phaseSummary.push(enters.length + ' enter');
+      if (transitionsIn.length) phaseSummary.push(transitionsIn.length + ' tr-in');
+      if (idles.length) phaseSummary.push(idles.length + ' idle');
+      if (transitionsOut.length) phaseSummary.push(transitionsOut.length + ' tr-out');
+      if (exits.length) phaseSummary.push(exits.length + ' exit');
+    }
+    showToast('Added ' + newClips.length + ' clip' + (newClips.length !== 1 ? 's' : '') + ' (' + phaseSummary.join(', ') + ') across ' + Math.max(1, laneCount) + ' lane' + (laneCount > 1 ? 's' : '') + '.', 'ok');
+    setTab('sequence');
+  }
+
+  // -------------------------------------------------------------------------
+  // 3D Viewer: send animation to the viewer via GLB export
+  // -------------------------------------------------------------------------
+  // Given a propType string (e.g. "Stairs", "Bench", "CHR_Violet"), find the
+  // best matching prop in the loaded props list using keyword overlap scoring.
+  // Returns the best match or null.
+  function findPropForType(propType) {
+    if (!propType || !props.length) return null;
+    // First check the user-configured exact map
+    try {
+      var map = JSON.parse(config.propTypeMap || '{}');
+      var exactPath = map[propType];
+      if (exactPath) {
+        // Find a loaded prop whose path starts with or equals the mapped path
+        var exact = props.find(function(p) {
+          return p.path && (p.path === exactPath || p.path.startsWith(exactPath));
+        });
+        if (exact) return exact;
+      }
+    } catch {}
+    // Fuzzy: break propType into keywords and score each prop name
+    var keywords = propType.toLowerCase()
+      .replace(/[_\s]+/g, ' ').trim().split(' ')
+      .filter(function(w) { return w.length > 2; });
+    var best = null, bestScore = 0;
+    props.forEach(function(p) {
+      // Strip SM_ / SK_ prefix for matching
+      var pname = p.name.toLowerCase().replace(/^(sm_|sk_|s_)/, '').replace(/[_\s]+/g, ' ');
+      var score = keywords.reduce(function(acc, kw) {
+        return acc + (pname.includes(kw) ? 2 : 0);
+      }, 0);
+      // Bonus: prop name includes the full propType string
+      if (pname.includes(propType.toLowerCase().replace(/[_\s]+/g, ' '))) score += 3;
+      if (score > bestScore) { bestScore = score; best = p; }
+    });
+    return bestScore > 0 ? best : null;
+  }
+
+  // Auto-load a prop matching the ARK's propType into the 3D viewer.
+  // Runs after the animation is loaded so the user sees things appear progressively.
+  async function autoLoadPropForArk(ark) {
+    var propType = ark && ark.propType;
+    if (!propType || ueStatus !== 'connected') return;
+    // Fetch props list if not yet loaded
+    var propList = props;
+    if (!propList.length) {
+      try {
+        var paths = (config.propSearchPaths || CONFIG_DEFAULTS.propSearchPaths)
+          .split(',').map(function(p) { return p.trim(); }).filter(Boolean);
+        propList = filterRealProps(await bridgeRef.current.listStationProps(paths));
+        setProps(propList);
+      } catch { return; }
+    }
+    if (!propList.length) return;
+    // Re-run finder with the fresh list (closure may be stale), filter sockets first
+    propList = filterRealProps(propList);
+    if (!propList.length) return;
+    var keywords = propType.toLowerCase().replace(/[_\s]+/g, ' ').trim().split(' ').filter(function(w) { return w.length > 2; });
+    var best = null, bestScore = 0;
+    propList.forEach(function(p) {
+      var pname = p.name.toLowerCase().replace(/^(sm_|sk_|s_)/, '').replace(/[_\s]+/g, ' ');
+      var score = keywords.reduce(function(acc, kw) { return acc + (pname.includes(kw) ? 2 : 0); }, 0);
+      if (pname.includes(propType.toLowerCase().replace(/[_\s]+/g, ' '))) score += 3;
+      if (score > bestScore) { bestScore = score; best = p; }
+    });
+    if (!best) return;
+    // Export and load the matched prop
+    try {
+      setViewerGlbProgress('Auto-loading prop: ' + best.name + '…');
+      var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+      var propOut = await exportOneLayer(best.path.split('.')[0], cacheDir, false, 'Prop');
+      if (!propOut) return;
+      var buf = await readGlbAsArrayBuffer(propOut);
+      var propId = 'prop_auto_' + Date.now();
+      viewerSend({ type: 'LOAD_PROP', id: propId, name: best.name, arrayBuffer: buf });
+      setViewerProps3d(function(prev) {
+        var filtered = prev.filter(function(p) { return !p.id.startsWith('prop_auto_'); });
+        return [...filtered, { id: propId, name: best.name + ' (auto)', path: propOut }];
+      });
+      showToast('Auto-loaded prop: ' + best.name, 'ok');
+    } catch (e) {
+      console.warn('[AutoProp] failed:', e.message);
+    } finally {
+      setViewerGlbProgress('');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  async function handleSendTo3DViewer(anm, ark) {
+    var uePath = anm.uePath || null;
+    if (!uePath) {
+      showToast('No UE path for ' + anm.raw + '. Connect UE and resolve parentage first.', 'warn');
+      return;
+    }
+    var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+    setTab('viewer');
+    setViewerGlbExporting(true);
+    setViewerGlbProgress('Exporting ' + anm.raw + '…');
+    try {
+      var animOut = await exportOneLayer(uePath, cacheDir, false, anm.raw);
+      if (!animOut) throw new Error('Export failed');
+      setViewerGlbProgress('Loading animation…');
+      var buf = await readGlbAsArrayBuffer(animOut);
+      var animId = 'anim_' + Date.now();
+      var slot = anm.slot || anm.label || '';
+      viewerSend({ type: 'LOAD_ANIMATION', id: animId, name: anm.raw, arrayBuffer: buf, slot: slot });
+      setViewerAnims(function(prev) { return [...prev, { id: animId, name: anm.raw, path: animOut, slot: slot, duration: 0 }]; });
+      showToast('Animation sent to 3D Viewer: ' + anm.raw, 'ok');
+      // Auto-load the matching prop in the background (non-blocking)
+      autoLoadPropForArk(ark);
+    } catch (e) {
+      showToast('GLB export failed: ' + e.message, 'warn');
+    } finally {
+      setViewerGlbExporting(false);
+      setViewerGlbProgress('');
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1327,32 +2546,77 @@ export default function AnimationViewerView() {
 
   var exportStats = exportMgrRef.current ? exportMgrRef.current.getStats() : { total: 0, done: 0, pct: 0, running: 0, queued: 0, failed: 0 };
 
+  var sequenceLanes = useMemo(function() {
+    var lanes = {};
+    sequence.forEach(function(clip) {
+      var slot = clip.characterSlot != null && clip.characterSlot !== '' ? Number(clip.characterSlot) : 0;
+      if (isNaN(slot)) slot = 0;
+      if (!lanes[slot]) lanes[slot] = { label: clip.characterLabel || ('Actor ' + (slot + 1)), clips: [] };
+      lanes[slot].clips.push(clip);
+    });
+    return lanes;
+  }, [sequence]);
+  var laneKeys = Object.keys(sequenceLanes).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+  var isMultiLane = laneKeys.length > 1;
+
   // -------------------------------------------------------------------------
-  // Sequence drag (pointer events)
+  // Sequence drag (pointer events — chess pattern, no setPointerCapture)
   // -------------------------------------------------------------------------
+  var seqContainerRef = useRef(null);
+
   function handleSeqDragStart(e, index) {
+    if (dragRef.current.active) return;
+    e.preventDefault();
     dragRef.current = { active: true, fromIndex: index, toIndex: index };
     setDragFrom(index);
+    setDragOver(-1);
 
+    function onMove(ev) {
+      if (!dragRef.current.active) return;
+      var container = seqContainerRef.current;
+      if (!container) return;
+      var cards = container.querySelectorAll('[data-seq-card]');
+      if (!cards.length) return;
+      var px = ev.clientX;
+      var bestIdx = dragRef.current.fromIndex;
+      for (var ci = 0; ci < cards.length; ci++) {
+        var rect = cards[ci].getBoundingClientRect();
+        var mid = rect.left + rect.width / 2;
+        if (px < mid) { bestIdx = ci; break; }
+        bestIdx = ci + 1;
+      }
+      if (bestIdx > sequence.length) bestIdx = sequence.length;
+      var from = dragRef.current.fromIndex;
+      if (bestIdx === from || bestIdx === from + 1) bestIdx = from;
+      dragRef.current.toIndex = bestIdx;
+      setDragOver(bestIdx);
+    }
     function onUp() {
-      var from = dragRef.current.fromIndex; var to = dragRef.current.toIndex;
-      if (from !== to && from >= 0 && to >= 0) {
+      var from = dragRef.current.fromIndex;
+      var to = dragRef.current.toIndex;
+      if (from >= 0 && to >= 0 && from !== to) {
         setSequence(function(prev) {
-          var next = [...prev]; var item = next.splice(from, 1)[0]; next.splice(to, 0, item); return next;
+          var next = prev.slice();
+          var item = next.splice(from, 1)[0];
+          var insertAt = to > from ? to - 1 : to;
+          next.splice(insertAt, 0, item);
+          return next;
         });
       }
       dragRef.current = { active: false, fromIndex: -1, toIndex: -1 };
       setDragFrom(-1);
       setDragOver(-1);
+      window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     }
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
-  function handleSeqDragOver(index) {
-    if (!dragRef.current.active) return;
-    dragRef.current.toIndex = index;
-    setDragOver(index);
+  function handleSeqDragHover() {
+    // Hover detection now handled by global pointermove in handleSeqDragStart
   }
 
   function handlePlaySequence() {
@@ -1422,6 +2686,169 @@ export default function AnimationViewerView() {
     showToast('UE sequence stopped.', 'info');
   }
 
+  async function handleSendSequenceToViewer() {
+    var bridge = bridgeRef.current;
+    if (!bridge) { showToast('UE bridge not ready.', 'warn'); return; }
+    var clipsWithPath = sequence.filter(function(c) { return c.uePath; });
+    if (!clipsWithPath.length) { showToast('No clips with UE paths.', 'warn'); return; }
+
+    // Switch to viewer tab FIRST so the iframe mounts and can receive messages
+    setTab('viewer');
+    setViewerGlbExporting(true);
+
+    // Wait for the iframe to mount and become ready (up to 3s)
+    for (var _wait = 0; _wait < 30 && !viewerMsgRef.current; _wait++) {
+      await new Promise(function(r) { setTimeout(r, 100); });
+    }
+    if (!viewerMsgRef.current) {
+      showToast('3D Viewer failed to initialize. Try again.', 'warn');
+      setViewerGlbExporting(false);
+      return;
+    }
+
+    var bySlot = {};
+    clipsWithPath.forEach(function(c) {
+      var s = c.characterSlot != null && c.characterSlot !== '' ? Number(c.characterSlot) : 0;
+      if (isNaN(s)) s = 0;
+      if (!bySlot[s]) bySlot[s] = [];
+      bySlot[s].push(c);
+    });
+    var slotKeys = Object.keys(bySlot).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
+    var multi = slotKeys.length > 1;
+    var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+    var loaded = 0;
+    var newAnims = [];
+    try {
+      if (multi) {
+        for (var si = 0; si < slotKeys.length; si++) {
+          var sk = slotKeys[si];
+          var slotNum = parseInt(sk, 10);
+          if (isNaN(slotNum)) slotNum = 0;
+          var slotClips = bySlot[sk];
+          var first = slotClips[0];
+          var skelPath = resolveSkeletonPath(config, first, first);
+          var cleanSkel = skelPath.split('.')[0];
+          setViewerGlbProgress('Character slot ' + slotNum + '…');
+          var charOut = await exportOneLayer(cleanSkel, cacheDir, true, 'Slot ' + slotNum);
+          if (!charOut) {
+            showToast('Character export failed for slot ' + slotNum + ' — check skeleton paths in Settings.', 'warn');
+            continue;
+          }
+          var charBuf = await readGlbAsArrayBuffer(charOut);
+          viewerSend({ type: 'LOAD_CHARACTER_SLOT', slotId: slotNum, name: 'Slot ' + slotNum, arrayBuffer: charBuf, format: 'glb' });
+          setViewerSlotCharPaths(function(prev) { var n = Object.assign({}, prev); n[slotNum] = charOut; return n; });
+          if (!viewerCharacter) setViewerCharacter({ name: slotKeys.length + ' characters (multi-slot)', path: charOut });
+          for (var ci = 0; ci < slotClips.length; ci++) {
+            var clip = slotClips[ci];
+            setViewerGlbProgress('Slot ' + slotNum + ' anim ' + (ci + 1) + '/' + slotClips.length + '…');
+            var animOut = await exportOneLayer(clip.uePath, cacheDir, false, 'Slot ' + slotNum + ' anim ' + (ci + 1));
+            if (!animOut) continue;
+            var buf = await readGlbAsArrayBuffer(animOut);
+            var animId = 'anim_seq_' + clip.clipId + '_s' + slotNum;
+            viewerSend({ type: 'LOAD_ANIMATION_SLOT', slotId: slotNum, id: animId, name: clip.animRaw || clip.animLabel, arrayBuffer: buf });
+            newAnims.push({ id: animId, name: clip.animRaw || clip.animLabel, path: animOut, slot: clip.animLabel || '', duration: 0, characterSlot: slotNum });
+            loaded++;
+          }
+        }
+        viewerSend({ type: 'SET_HOLODECK', enabled: true });
+        if (sequenceSocketLayout && sequenceSocketLayout.path && bridge) {
+          try {
+            console.log('[SocketPipeline] Multi-slot: reading layout from UE:', sequenceSocketLayout.path);
+            var socketData = await bridge.readSocketLayout(sequenceSocketLayout.path);
+            console.log('[SocketPipeline] readSocketLayout result:', JSON.stringify(socketData, null, 2));
+            var socketsToApply = (socketData && socketData.sockets && socketData.sockets.length > 0)
+              ? socketData.sockets
+              : _generateFallbackSockets(socketData ? socketData.metadata : null, slotKeys.length);
+            var sockSource = (socketData && socketData.sockets && socketData.sockets.length > 0) ? 'ue-native' : 'fallback-generated';
+            console.log('[SocketPipeline] Sending', socketsToApply.length, 'sockets to viewer (source:', sockSource + ')');
+            socketsToApply.forEach(function(s, i) {
+              console.log('[SocketPipeline]   [' + i + '] pos=(' + (s.position ? s.position.x : 0) + ',' + (s.position ? s.position.y : 0) + ',' + (s.position ? s.position.z : 0) + ') rot=' + JSON.stringify(s.rotation));
+            });
+            setSocketDebugData({ sockets: socketsToApply, metadata: socketData ? socketData.metadata : {}, debug: socketData ? socketData.debug : [], source: sockSource, assetType: socketData ? socketData.assetType : null, error: null, appliedCount: null });
+            if (socketsToApply.length > 0) {
+              viewerSend({ type: 'SET_SOCKET_LAYOUT', sockets: socketsToApply });
+            }
+          } catch (slErr) {
+            console.warn('[SocketPipeline] Socket layout read failed, using generated fallback:', slErr);
+            var fallbackSockets = _generateFallbackSockets(null, slotKeys.length);
+            setSocketDebugData({ sockets: fallbackSockets, metadata: {}, debug: [], source: 'fallback-on-error', error: String(slErr.message || slErr), appliedCount: null });
+            if (fallbackSockets.length > 0) viewerSend({ type: 'SET_SOCKET_LAYOUT', sockets: fallbackSockets });
+          }
+        } else if (slotKeys.length > 1) {
+          var autoSockets = _generateFallbackSockets(null, slotKeys.length);
+          console.log('[SocketPipeline] No layout selected, auto-spacing ' + slotKeys.length + ' slots');
+          setSocketDebugData({ sockets: autoSockets, metadata: {}, debug: [], source: 'auto-spacing', error: null, appliedCount: null });
+          viewerSend({ type: 'SET_SOCKET_LAYOUT', sockets: autoSockets });
+        } else {
+          console.log('[SocketPipeline] Single slot, no socket layout selected — no positioning');
+        }
+        viewerSend({ type: 'PLAY_ALL_SLOTS' });
+      } else {
+        // Single-slot: export character model first, then animations
+        var firstClip = clipsWithPath[0];
+        var singleSkel = resolveSkeletonPath(config, firstClip, firstClip);
+        var cleanSingleSkel = singleSkel.split('.')[0];
+        setViewerGlbProgress('Exporting character…');
+        var singleCharOut = await exportOneLayer(cleanSingleSkel, cacheDir, true, 'Character');
+        if (singleCharOut) {
+          var singleCharBuf = await readGlbAsArrayBuffer(singleCharOut);
+          viewerSend({ type: 'LOAD_CHARACTER', arrayBuffer: singleCharBuf, format: 'glb' });
+          setViewerCharacter({ name: 'Sequence Character', path: singleCharOut });
+        }
+
+        for (var i = 0; i < clipsWithPath.length; i++) {
+          var clip1 = clipsWithPath[i];
+          setViewerGlbProgress('Exporting ' + (i + 1) + '/' + clipsWithPath.length + '…');
+          var animOut1 = await exportOneLayer(clip1.uePath, cacheDir, false, 'Anim ' + (i + 1));
+          if (!animOut1) continue;
+          var buf1 = await readGlbAsArrayBuffer(animOut1);
+          var animId1 = 'anim_seq_' + clip1.clipId;
+          viewerSend({ type: 'LOAD_ANIMATION', id: animId1, name: clip1.animRaw || clip1.animLabel, arrayBuffer: buf1, slot: clip1.animLabel || '' });
+          newAnims.push({ id: animId1, name: clip1.animRaw || clip1.animLabel, path: animOut1, slot: clip1.animLabel || '', duration: 0 });
+          loaded++;
+        }
+        viewerSend({ type: 'SET_HOLODECK', enabled: true });
+        if (sequenceSocketLayout && sequenceSocketLayout.path && bridge) {
+          try {
+            console.log('[SocketPipeline] Single-slot: reading layout from UE:', sequenceSocketLayout.path);
+            var singleSocketData = await bridge.readSocketLayout(sequenceSocketLayout.path);
+            console.log('[SocketPipeline] Single-slot readSocketLayout result:', JSON.stringify(singleSocketData, null, 2));
+            var singleSockets = (singleSocketData && singleSocketData.sockets && singleSocketData.sockets.length > 0)
+              ? singleSocketData.sockets
+              : _generateFallbackSockets(singleSocketData ? singleSocketData.metadata : null, 1);
+            var singleSockSource = (singleSocketData && singleSocketData.sockets && singleSocketData.sockets.length > 0) ? 'ue-native' : 'fallback-generated';
+            console.log('[SocketPipeline] Single-slot: sending', singleSockets.length, 'sockets (source:', singleSockSource + ')');
+            singleSockets.forEach(function(s, i) {
+              console.log('[SocketPipeline]   [' + i + '] pos=(' + (s.position ? s.position.x : 0) + ',' + (s.position ? s.position.y : 0) + ',' + (s.position ? s.position.z : 0) + ') rot=' + JSON.stringify(s.rotation));
+            });
+            setSocketDebugData({ sockets: singleSockets, metadata: singleSocketData ? singleSocketData.metadata : {}, debug: singleSocketData ? singleSocketData.debug : [], source: singleSockSource, error: null, appliedCount: null });
+            if (singleSockets.length > 0) {
+              viewerSend({ type: 'SET_SOCKET_LAYOUT', sockets: singleSockets });
+            }
+          } catch (slErr2) {
+            console.warn('[SocketPipeline] Socket layout read failed (single-slot):', slErr2);
+            setSocketDebugData({ sockets: [], metadata: {}, debug: [], source: null, error: String(slErr2.message || slErr2), appliedCount: null });
+          }
+        }
+        viewerSend({ type: 'PLAY' });
+      }
+      if (newAnims.length) {
+        setViewerAnims(function(prev) { return [...prev, ...newAnims]; });
+      }
+      if (loaded > 0) {
+        showToast('Sent ' + loaded + ' animation' + (loaded !== 1 ? 's' : '') + ' to 3D Viewer' + (multi ? ' (multi-slot)' : ''), 'ok');
+      } else {
+        showToast('No animations could be exported. Check UE connection.', 'warn');
+      }
+    } catch (e) {
+      console.error('[Viewer] Seq send failed', e);
+      showToast('Send failed: ' + (e.message || e), 'warn');
+    } finally {
+      setViewerGlbExporting(false);
+      setViewerGlbProgress('');
+    }
+  }
+
   function handleSortBySlot() {
     var order = { TrIn: 0, Entry: 1, Idle: 2, TrOut: 3, Exit: 4 };
     setSequence(function(prev) {
@@ -1434,23 +2861,68 @@ export default function AnimationViewerView() {
     });
   }
 
+  // Filter out socket-only placeholder meshes — they have no renderable geometry.
+  function filterRealProps(list) {
+    return (list || []).filter(function(p) {
+      // Blueprint Class assets are always real props — pass them through unchanged
+      if (p.isBlueprint) return true;
+      var n = (p.name || '').toLowerCase();
+      return !n.endsWith('socketsonly') && !n.endsWith('_sockets') &&
+             !n.endsWith('_socket')     && !n.includes('socketonly') &&
+             !n.endsWith('_root')       && !n.endsWith('_pivot')     &&
+             !n.endsWith('_attach');
+    });
+  }
+
   function handleFetchProps() {
     var bridge = bridgeRef.current;
     if (!bridge || !bridge.isConnected) {
       showToast('Connect UE first to browse props.', 'warn');
       return;
     }
-    var paths = (config.propSearchPaths || '/Game/Gameplay/Stations,/Game/Art/Props/Stations')
+    var paths = (config.propSearchPaths || CONFIG_DEFAULTS.propSearchPaths)
       .split(',').map(function(p) { return p.trim(); }).filter(Boolean);
     bridge.listStationProps(paths).then(function(result) {
-      setProps(result || []);
-      if (!result || result.length === 0) showToast('No static/skeletal meshes found in those paths.', 'warn');
+      var filtered = filterRealProps(result);
+      setProps(filtered);
+      if (!filtered.length) showToast('No props with geometry found. Check Prop Search Paths in Settings.', 'warn');
     }).catch(function(err) {
       showToast('Prop scan failed: ' + (err.message || err), 'error');
     });
   }
 
-  function handleAssignProp(clipId, propPath, propNameVal) {
+  function handleAssignProp(clipId, propPath, propNameVal, propMeta) {
+    // Special case: assigning a prop to the 3D viewer directly (not a sequence clip)
+    if (clipId === '__viewer_prop__') {
+      setShowPropPicker(false);
+      setPendingClipId(null);
+      var cacheDir = config.glbCachePath || CONFIG_DEFAULTS.glbCachePath;
+      setViewerGlbExporting(true);
+      setViewerGlbProgress('Exporting prop GLB…');
+      var isBlueprint = propMeta && propMeta.isBlueprint;
+      var exportPromise = isBlueprint
+        ? bridgeRef.current.exportBlueprintGlb(
+            (propMeta.blueprintPath || propPath).split('.')[0], cacheDir)
+        : bridgeRef.current.exportGlb([propPath.split('.')[0]], cacheDir);
+      exportPromise.then(function(result) {
+        var exp = result && result.exports && result.exports[0];
+        if (!exp || !exp.ok) throw new Error(exp ? (exp.error || 'Export failed') : 'No result');
+        setViewerGlbProgress('Loading prop…');
+        return readGlbAsArrayBuffer(exp.out).then(function(buf) {
+          var propId = 'prop_' + Date.now();
+          viewerSend({ type: 'LOAD_PROP', id: propId, name: propNameVal, arrayBuffer: buf });
+          setViewerProps3d(function(prev) { return [...prev, { id: propId, name: propNameVal, path: exp.out }]; });
+          showToast('Prop added to 3D Viewer: ' + propNameVal, 'ok');
+        });
+      }).catch(function(e) {
+        showToast('Prop GLB export failed: ' + e.message, 'warn');
+      }).finally(function() {
+        setViewerGlbExporting(false);
+        setViewerGlbProgress('');
+      });
+      return;
+    }
+
     setSequence(function(prev) {
       return prev.map(function(c) {
         if (c.clipId !== clipId) return c;
@@ -1485,7 +2957,20 @@ export default function AnimationViewerView() {
   function handleExportSequenceJson() {
     var data = sequence.map(function(c) {
       var found = ueAssets.find(function(a) { return a.name === c.animRaw; });
-      return { animName: c.animRaw, animLabel: c.animLabel, arkName: c.arkName, behaviorName: c.behaviorName, sitType: c.sitType, slotConfig: c.slotConfig, uePath: found?.path || c.uePath || null, videoPath: c.videoPath || null };
+      return {
+        animName: c.animRaw,
+        animLabel: c.animLabel,
+        arkName: c.arkName,
+        behaviorName: c.behaviorName,
+        sitType: c.sitType,
+        slotConfig: c.slotConfig,
+        uePath: found?.path || c.uePath || null,
+        videoPath: c.videoPath || null,
+        characterSlot: c.characterSlot,
+        phaseType: c.phaseType,
+        characterLabel: c.characterLabel,
+        arkTags: c.arkTags || null,
+      };
     });
     var blob = new Blob([JSON.stringify({ sequence: data, createdAt: new Date().toISOString() }, null, 2)], { type: 'application/json' });
     var url = URL.createObjectURL(blob); var a = document.createElement('a');
@@ -1496,7 +2981,7 @@ export default function AnimationViewerView() {
   // Styles
   // -------------------------------------------------------------------------
   var S = {
-    root: { display: 'flex', flexDirection: 'column', height: '100%', background: '#0f172a', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', overflow: 'hidden' },
+    root: { position: 'relative', display: 'flex', flexDirection: 'column', height: '100%', background: '#0f172a', color: '#e2e8f0', fontFamily: 'system-ui, sans-serif', overflow: 'hidden' },
     header: { display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', background: '#1e293b', borderBottom: '1px solid #334155', flexShrink: 0 },
     tabBar: { display: 'flex', borderBottom: '1px solid #334155', background: '#1e293b', flexShrink: 0 },
     tab: function(active) { return { padding: '8px 18px', fontSize: 13, fontWeight: 600, cursor: 'pointer', color: active ? '#60a5fa' : '#64748b', background: 'none', border: 'none', borderBottom: active ? '2px solid #3b82f6' : '2px solid transparent' }; },
@@ -1510,6 +2995,7 @@ export default function AnimationViewerView() {
   var TABS = [
     { id: 'catalog', label: 'Catalog' },
     { id: 'sequence', label: 'Sequence (' + sequence.length + ')' },
+    { id: 'viewer', label: '3D Viewer' },
     { id: 'export', label: exportQueue.length > 0 ? 'Export (' + exportStats.queued + '+' + exportStats.running + ')' : 'Export' },
     { id: 'settings', label: 'Settings' },
   ];
@@ -1523,8 +3009,8 @@ export default function AnimationViewerView() {
       <div style={S.header}>
         <span style={{ fontSize: 16, fontWeight: 700, color: '#e2e8f0', marginRight: 4 }}><W k="Animation Viewer" /></span>
         <ConnectionBadge status={ueStatus} />
-        <button onClick={handleConnectUE} style={S.btn(ueStatus === 'connected' ? 'ghost' : 'primary')}>
-          {ueStatus === 'connected' ? 'Disconnect UE' : ueStatus === 'connecting' ? 'Connecting…' : 'Connect UE'}
+        <button onClick={handleConnectUE} disabled={scanning} style={S.btn(ueStatus === 'connected' ? 'ghost' : 'primary')}>
+          {ueStatus === 'connected' ? 'Disconnect UE' : ueStatus === 'connecting' || scanning ? 'Connecting…' : 'Connect + Scan'}
         </button>
         {ueStatus === 'connected' && (
           <button onClick={handleUeDebug} style={S.btn('ghost')} title="Run a quick Python test and show raw UE response">
@@ -1538,7 +3024,6 @@ export default function AnimationViewerView() {
             {showDebug ? '▾ Debug' : '▸ Debug'} ({debugLog.length})
           </button>
         )}
-        {/* Cache age indicator */}
         {cacheSavedAt && !scanning && (
           <span style={{ fontSize: 11, color: '#475569', whiteSpace: 'nowrap' }}
             title={'Cache: ' + cacheSize + ' KB · Saved ' + new Date(cacheSavedAt).toLocaleString()}>
@@ -1557,7 +3042,7 @@ export default function AnimationViewerView() {
             style={{ ...S.btn('ghost'), fontSize: 11, padding: '3px 8px', opacity: 0.7 }}>✕ Cache</button>
         )}
         <button onClick={handleScan} disabled={scanning} style={S.btn('violet')}>
-          {scanning ? (scanProgress || 'Scanning…') : (cacheSavedAt ? '⟳ Rescan' : '⟳ Scan Content')}
+          {scanning ? (scanProgress || 'Scanning…') : '⟳ Rescan'}
         </button>
       </div>
 
@@ -1652,9 +3137,9 @@ export default function AnimationViewerView() {
                   <div style={{ marginTop: 4, background: '#0a1120', borderRadius: 4, padding: '4px 6px' }}>
                     {Array.isArray(entry.parsed)
                       ? <span style={{ fontSize: 10, color: '#4ade80', fontFamily: 'monospace' }}>
-                          Parsed: {entry.parsed.length} items (first: {JSON.stringify(entry.parsed[0]).slice(0, 120)})
+                          Parsed: {entry.parsed.length} items (first: {(JSON.stringify(entry.parsed[0]) || '').slice(0, 120)})
                         </span>
-                      : typeof entry.parsed === 'object'
+                      : (entry.parsed && typeof entry.parsed === 'object')
                         ? Object.keys(entry.parsed).map(function(k) {
                             var v = entry.parsed[k];
                             var isObj = v && typeof v === 'object';
@@ -1731,7 +3216,7 @@ export default function AnimationViewerView() {
             {/* Empty states */}
             {!scanResult && !scanning && (
               <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', fontSize: 13, textAlign: 'center', padding: 24 }}>
-                Configure the UE Content Root in Settings,<br />then click "Scan Content".
+                Configure the UE Content Root in Settings,<br />then click "Connect + Scan".
               </div>
             )}
             {scanning && (
@@ -1766,6 +3251,8 @@ export default function AnimationViewerView() {
                         ueResolved={isUeResolved}
                         onExportAll={function() { handleExportAllRootAnims(ark); }}
                         onAddAllToSeq={function() { handleAddAllToSequence(ark); }}
+                        onAddArkToSeq={handleAddArkToSequence}
+                        hasBehaviorData={!!ark.linkedDa || behaviorUeData.length > 0}
                         onRefreshParentage={function() { fetchSingleArkParentage(ark); }}
                       />
 
@@ -1794,6 +3281,7 @@ export default function AnimationViewerView() {
                                 onPlayInUE={handlePlayInUE}
                                 onExport={handleExportAnm}
                                 onAddToSeq={handleAddToSequence}
+                                onSendTo3D={handleSendTo3DViewer}
                               />
                             );
                           })}
@@ -1906,20 +3394,99 @@ export default function AnimationViewerView() {
             <span style={{ fontSize: 11, color: sequence.filter(function(c) { return c.videoPath; }).length > 0 ? '#4ade80' : '#475569' }}>
               {sequence.filter(function(c) { return c.videoPath; }).length} with video
             </span>
+            <div style={{ position: 'relative' }}>
+              <button
+                onClick={function() { setShowSeqSocketPicker(!showSeqSocketPicker); }}
+                style={{
+                  fontSize: 10, fontWeight: 600, padding: '3px 10px', borderRadius: 4, cursor: 'pointer',
+                  background: sequenceSocketLayout ? '#7c3aed18' : '#1e293b',
+                  color: sequenceSocketLayout ? '#a78bfa' : '#64748b',
+                  border: '1px solid ' + (sequenceSocketLayout ? '#7c3aed44' : '#334155'),
+                  display: 'flex', alignItems: 'center', gap: 4,
+                }}
+                title={sequenceSocketLayout ? 'Socket: ' + (sequenceSocketLayout.path || sequenceSocketLayout.name) : 'Select socket layout for all clips'}
+              >
+                <span>⬡</span>
+                <span>{sequenceSocketLayout ? sequenceSocketLayout.name : 'Socket Layout'}</span>
+                <span style={{ fontSize: 8, opacity: 0.6 }}>▼</span>
+              </button>
+              {showSeqSocketPicker && (
+                <div style={{
+                  position: 'absolute', top: '100%', left: 0, zIndex: 100, marginTop: 4,
+                  background: '#1e293b', border: '1px solid #334155', borderRadius: 6,
+                  maxHeight: 240, overflowY: 'auto', width: 260, boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+                }}>
+                  <div style={{ padding: '6px 10px', fontSize: 10, fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.06em', borderBottom: '1px solid #334155' }}>
+                    Socket Layout (all clips)
+                  </div>
+                  {sequenceSocketLayout && (
+                    <div
+                      onClick={function() { setSequenceSocketLayout(null); setShowSeqSocketPicker(false); }}
+                      style={{ padding: '6px 10px', fontSize: 11, color: '#f87171', cursor: 'pointer', borderBottom: '1px solid #1e293b44' }}
+                      onMouseEnter={function(e) { e.currentTarget.style.background = '#334155'; }}
+                      onMouseLeave={function(e) { e.currentTarget.style.background = 'transparent'; }}
+                    >✕ Clear socket</div>
+                  )}
+                  {socketLayouts.length === 0 ? (
+                    <div style={{ padding: '10px', fontSize: 11, color: '#475569', textAlign: 'center' }}>
+                      {ueStatus === 'connected' ? 'No socket layouts loaded. Fetch from UE first.' : 'Connect to UE to load socket layouts.'}
+                    </div>
+                  ) : socketLayouts.map(function(sl) {
+                    var isActive = sequenceSocketLayout && (sequenceSocketLayout.name || sequenceSocketLayout.path) === (sl.name || sl.path);
+                    var metaPills = [];
+                    if (sl.sitType) metaPills.push(sl.sitType);
+                    if (sl.slotConfig) metaPills.push(sl.slotConfig.toUpperCase());
+                    if (sl.propType) metaPills.push(sl.propType);
+                    return (
+                      <div key={sl.name || sl.path}
+                        onClick={function() { setSequenceSocketLayout(sl); setShowSeqSocketPicker(false); }}
+                        style={{
+                          padding: '5px 10px', fontSize: 11, cursor: 'pointer',
+                          color: isActive ? '#a78bfa' : '#cbd5e1',
+                          background: isActive ? '#7c3aed18' : 'transparent',
+                          borderBottom: '1px solid #1e293b44',
+                        }}
+                        onMouseEnter={function(e) { if (!isActive) e.currentTarget.style.background = '#334155'; }}
+                        onMouseLeave={function(e) { e.currentTarget.style.background = isActive ? '#7c3aed18' : 'transparent'; }}
+                      >
+                        <div style={{ fontWeight: isActive ? 600 : 400 }}>{sl.name || sl.path.split('/').pop()}</div>
+                        {metaPills.length > 0 && (
+                          <div style={{ display: 'flex', gap: 3, marginTop: 2 }}>
+                            {metaPills.map(function(p, pi) {
+                              return <span key={pi} style={{ fontSize: 9, padding: '1px 4px', borderRadius: 3, background: '#334155', color: '#94a3b8' }}>{p}</span>;
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <button
+              onClick={function() { setShowSocketDebug(!showSocketDebug); }}
+              style={{
+                fontSize: 10, fontWeight: 600, padding: '3px 10px', borderRadius: 4, cursor: 'pointer',
+                background: showSocketDebug ? '#f59e0b18' : '#1e293b',
+                color: showSocketDebug ? '#fbbf24' : '#64748b',
+                border: '1px solid ' + (showSocketDebug ? '#f59e0b44' : '#334155'),
+              }}
+              title="Socket debug panel — inspect resolved positions, preview markers, apply without animations"
+            >
+              <span>🔧</span> Socket Debug{socketDebugData && socketDebugData.appliedCount != null ? ' (' + socketDebugData.appliedCount + ' applied)' : ''}
+            </button>
             <div style={{ flex: 1 }} />
             {sequence.length > 1 && (
               <button onClick={handleSortBySlot} style={S.btn('ghost')} title="Sort by TrIn → Idle → TrOut order">⇅ Slot Order</button>
             )}
             {sequence.length > 0 && (
               <>
-                {/* UE live preview — plays without needing MP4 exports */}
                 {ueStatus === 'connected' && (
-                  <button onClick={handlePlayInUESequence} style={S.btn('primary')} title="Play sequence live in UE viewport (no export needed)">▶ Preview in UE</button>
+                  <button onClick={handleSendSequenceToViewer} disabled={viewerGlbExporting}
+                    style={S.btn('primary')} title="Export sequence to 3D Viewer for playback and inspection">
+                    {viewerGlbExporting ? '⏳ Sending…' : '▶ Send to 3D Viewer'}
+                  </button>
                 )}
-                {ueStatus === 'connected' && ueSeqTimersRef.current.length > 0 && (
-                  <button onClick={handleStopUESequence} style={S.btn('danger')} title="Stop UE sequence">■ Stop</button>
-                )}
-                {/* Video preview — requires matched MP4 exports */}
                 {sequence.some(function(c) { return c.videoPath; }) && (
                   <button onClick={handlePlaySequence} style={S.btn('ghost')} title="Play matched video exports in sequence">▶ Video Stitch</button>
                 )}
@@ -1927,10 +3494,238 @@ export default function AnimationViewerView() {
                   <button onClick={handleFetchProps} style={S.btn('ghost')} title="Fetch props from UE">⬡ Props</button>
                 )}
                 <button onClick={handleExportSequenceJson} style={S.btn('ghost')}>↓ JSON</button>
-                <button onClick={function() { handleStopUESequence(); setSequence([]); setSeqPlaying(false); setPreviewVideoSrc(null); }} style={S.btn('danger')}>Clear</button>
+                <button onClick={function() { handleStopUESequence(); setSequence([]); setSeqPlaying(false); setPreviewVideoSrc(null); setSequenceSocketLayout(null); setSocketDebugData(null); setSocketPreviewActive(false); }} style={S.btn('danger')}>Clear</button>
               </>
             )}
           </div>
+
+          {/* Socket Debug Panel */}
+          {showSocketDebug && (
+            <div style={{ background: '#0f172a', borderBottom: '1px solid #334155', padding: '10px 16px', flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: '#fbbf24' }}>Socket Debug</span>
+                <span style={{ fontSize: 10, color: '#64748b' }}>
+                  Selected: {sequenceSocketLayout ? (sequenceSocketLayout.name || sequenceSocketLayout.path) : 'None'}
+                </span>
+                {socketDebugData && socketDebugData.inferred && (
+                  <span style={{ fontSize: 9, color: '#64748b' }}>
+                    [inferred: {socketDebugData.inferred.slots ? socketDebugData.inferred.slots + ' slots' : ''}{socketDebugData.inferred.prop ? ' ' + socketDebugData.inferred.prop : ''}{socketDebugData.inferred.sit ? ' ' + socketDebugData.inferred.sit : ''}]
+                  </span>
+                )}
+                {viewerMsgRef.current ? (
+                  <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#4ade8018', color: '#4ade80' }}>viewer ready</span>
+                ) : (
+                  <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#f8717118', color: '#f87171' }}>viewer not mounted</span>
+                )}
+                <div style={{ flex: 1 }} />
+                <button
+                  onClick={handleSocketTestRead}
+                  disabled={!sequenceSocketLayout || ueStatus !== 'connected'}
+                  style={Object.assign({}, S.btn('ghost'), {
+                    fontSize: 10, padding: '2px 8px',
+                    opacity: (!sequenceSocketLayout || ueStatus !== 'connected') ? 0.4 : 1,
+                    color: '#38bdf8',
+                    border: '1px solid #38bdf844',
+                  })}
+                  title="Fetch socket data from UE for the selected layout"
+                >⬡ Test Read from UE</button>
+                <button
+                  onClick={handleSocketPreviewInViewer}
+                  disabled={!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0}
+                  style={Object.assign({}, S.btn('ghost'), {
+                    fontSize: 10, padding: '2px 8px',
+                    opacity: (!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0) ? 0.4 : 1,
+                    color: '#a78bfa',
+                    border: '1px solid #7c3aed44',
+                  })}
+                  title="Show colored sphere markers at socket positions in 3D viewer"
+                >◉ Preview Markers</button>
+                <button
+                  onClick={handleSocketApplyToModel}
+                  disabled={!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0}
+                  style={Object.assign({}, S.btn('ghost'), {
+                    fontSize: 10, padding: '2px 8px',
+                    opacity: (!socketDebugData || !socketDebugData.sockets || socketDebugData.sockets.length === 0) ? 0.4 : 1,
+                    color: '#4ade80',
+                    border: '1px solid #4ade8044',
+                  })}
+                  title="Apply socket positions to loaded characters (no animation needed)"
+                >⬡ Apply to Model</button>
+                {socketPreviewActive && (
+                  <button
+                    onClick={handleClearSocketPreview}
+                    style={Object.assign({}, S.btn('ghost'), { fontSize: 10, padding: '2px 8px', color: '#f87171', border: '1px solid #f8717144' })}
+                  >✕ Clear Markers</button>
+                )}
+              </div>
+
+              {socketDebugData && socketDebugData.loading && (
+                <div style={{ fontSize: 11, color: '#94a3b8', padding: '6px 0' }}>⏳ Reading socket data from UE…</div>
+              )}
+
+              {socketDebugData && !socketDebugData.loading && (function() {
+                var dd = socketDebugData;
+                var hasSockets = dd.sockets && dd.sockets.length > 0;
+                var isNative = dd.source === 'ue-native';
+                var ueScale = 0.01;
+                var DEG2RAD = Math.PI / 180;
+                var SLOT_COLORS = ['#38bdf8', '#f472b6', '#4ade80', '#fbbf24', '#a78bfa', '#fb923c'];
+
+                return (
+                  <div>
+                    {/* Error / warning banner */}
+                    {dd.error && (
+                      <div style={{ fontSize: 11, color: '#fbbf24', padding: '6px 10px', background: '#f59e0b12', borderRadius: 4, marginBottom: 6, border: '1px solid #f59e0b33' }}>
+                        ⚠ {dd.error}
+                      </div>
+                    )}
+
+                    {/* ── UE Debug Log (always visible when present) ── */}
+                    {dd.debug && dd.debug.length > 0 && (
+                      <div style={{ marginBottom: 8 }}>
+                        <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 3, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                          UE Python Log ({dd.debug.length} entries)
+                        </div>
+                        <div style={{ fontSize: 9, color: '#94a3b8', fontFamily: 'monospace', maxHeight: 200, overflowY: 'auto', background: '#020617', borderRadius: 4, padding: 8, border: '1px solid #1e293b', lineHeight: 1.6 }}>
+                          {dd.debug.map(function(d, di) {
+                            var text = typeof d === 'string' ? d : JSON.stringify(d);
+                            var isError = /error|fail|FAILED|None/i.test(text);
+                            var isSocket = /socket/i.test(text);
+                            var isMethod = /^Method|^Fallback|^SM |^StaticMesh|^SceneComponent|^Final/i.test(text);
+                            var lineColor = isError ? '#f87171' : isMethod ? '#60a5fa' : isSocket ? '#a78bfa' : '#64748b';
+                            return <div key={di} style={{ color: lineColor, borderBottom: isMethod ? '1px solid #1e293b' : 'none', paddingBottom: isMethod ? 2 : 0, marginBottom: isMethod ? 2 : 0 }}>{text}</div>;
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* ── Source & metadata pills ── */}
+                    <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span style={{ fontSize: 10, fontWeight: 600, padding: '2px 6px', borderRadius: 3, background: isNative ? '#4ade8018' : '#f59e0b18', color: isNative ? '#4ade80' : '#fbbf24' }}>
+                        {isNative ? '✓ UE Native Sockets' : '⚡ Fallback Generated'}
+                      </span>
+                      {hasSockets && (
+                        <span style={{ fontSize: 10, padding: '2px 6px', borderRadius: 3, background: '#334155', color: '#94a3b8' }}>
+                          {dd.sockets.length} socket{dd.sockets.length !== 1 ? 's' : ''}
+                        </span>
+                      )}
+                      {dd.assetType && (
+                        <span style={{ fontSize: 10, padding: '2px 6px', borderRadius: 3, background: '#334155', color: '#94a3b8' }}>
+                          {dd.assetType}
+                        </span>
+                      )}
+                      {dd.layoutName && (
+                        <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#1e293b', color: '#475569', fontFamily: 'monospace' }}>
+                          {dd.layoutName}
+                        </span>
+                      )}
+                      {dd.appliedCount != null && (
+                        <span style={{ fontSize: 10, fontWeight: 600, padding: '2px 6px', borderRadius: 3, background: dd.appliedCount > 0 ? '#4ade8018' : '#f8717118', color: dd.appliedCount > 0 ? '#4ade80' : '#f87171' }}>
+                          {dd.appliedCount > 0 ? '✓ Applied to ' + dd.appliedCount + ' char' + (dd.appliedCount !== 1 ? 's' : '') : '✕ Applied to 0 characters'}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* ── Metadata row ── */}
+                    {dd.metadata && (dd.metadata.sitType || dd.metadata.propType || dd.metadata.slotCount || dd.metadata.connections) && (
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 6, flexWrap: 'wrap' }}>
+                        {dd.metadata.connections && <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#7c3aed22', color: '#a78bfa' }}>connections: {dd.metadata.connections}</span>}
+                        {dd.metadata.sitType && <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#7c3aed22', color: '#a78bfa' }}>sit: {dd.metadata.sitType}</span>}
+                        {dd.metadata.propType && <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#7c3aed22', color: '#a78bfa' }}>prop: {dd.metadata.propType}</span>}
+                        {dd.metadata.slotCount != null && <span style={{ fontSize: 9, padding: '1px 5px', borderRadius: 3, background: '#7c3aed22', color: '#a78bfa' }}>slots: {dd.metadata.slotCount}</span>}
+                      </div>
+                    )}
+
+                    {/* ── Socket cards ── */}
+                    {hasSockets && (
+                      <div>
+                        <div style={{ fontSize: 10, fontWeight: 700, color: '#64748b', marginBottom: 4, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                          Socket Positions {isNative ? '(from UE)' : '(generated fallback)'}
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 6 }}>
+                          {dd.sockets.map(function(sock, si) {
+                            var color = SLOT_COLORS[si % SLOT_COLORS.length];
+                            var uePos = sock.position || { x: 0, y: 0, z: 0 };
+                            var threePos = {
+                              x: (uePos.x || 0) * ueScale,
+                              y: (uePos.z || 0) * ueScale,
+                              z: (uePos.y || 0) * ueScale,
+                            };
+                            var hasQuat = sock.rotation && sock.rotation.w != null;
+                            var hasEuler = sock.rotation && !hasQuat && (sock.rotation.pitch != null || sock.rotation.yaw != null);
+                            return (
+                              <div key={si} style={{ background: '#1e293b', border: '1px solid #334155', borderRadius: 6, padding: '8px 10px', borderLeft: '3px solid ' + color }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                                  <span style={{ fontSize: 11, fontWeight: 700, color: color }}>
+                                    Slot {sock.slotId != null ? sock.slotId : si}
+                                  </span>
+                                  {sock.socketName && <span style={{ fontSize: 9, color: '#64748b', fontFamily: 'monospace' }}>{sock.socketName}</span>}
+                                  {sock.generated && <span style={{ fontSize: 8, padding: '0 4px', borderRadius: 2, background: '#f59e0b22', color: '#fbbf24', fontWeight: 600 }}>GEN</span>}
+                                </div>
+                                <table style={{ fontSize: 9, fontFamily: 'monospace', color: '#94a3b8', borderCollapse: 'collapse', width: '100%' }}>
+                                  <tbody>
+                                    <tr>
+                                      <td style={{ color: '#475569', paddingRight: 8, verticalAlign: 'top', whiteSpace: 'nowrap' }}>UE pos</td>
+                                      <td>x={_fmtNum(uePos.x)} y={_fmtNum(uePos.y)} z={_fmtNum(uePos.z)}</td>
+                                    </tr>
+                                    <tr style={{ color: '#60a5fa' }}>
+                                      <td style={{ paddingRight: 8, verticalAlign: 'top', whiteSpace: 'nowrap' }}>Three pos</td>
+                                      <td>x={threePos.x.toFixed(4)} y={threePos.y.toFixed(4)} z={threePos.z.toFixed(4)}</td>
+                                    </tr>
+                                    {hasQuat && (
+                                      <tr>
+                                        <td style={{ color: '#475569', paddingRight: 8 }}>quat</td>
+                                        <td>x={_fmtNum(sock.rotation.x)} y={_fmtNum(sock.rotation.y)} z={_fmtNum(sock.rotation.z)} w={_fmtNum(sock.rotation.w)}</td>
+                                      </tr>
+                                    )}
+                                    {hasEuler && (
+                                      <tr>
+                                        <td style={{ color: '#475569', paddingRight: 8 }}>euler°</td>
+                                        <td>p={_fmtNum(sock.rotation.pitch)} y={_fmtNum(sock.rotation.yaw)} r={_fmtNum(sock.rotation.roll)}</td>
+                                      </tr>
+                                    )}
+                                    {hasEuler && (
+                                      <tr style={{ color: '#60a5fa' }}>
+                                        <td style={{ paddingRight: 8 }}>Three rad</td>
+                                        <td>rx={((sock.rotation.roll || 0) * DEG2RAD).toFixed(4)} ry={(-((sock.rotation.yaw || 0)) * DEG2RAD).toFixed(4)} rz={((sock.rotation.pitch || 0) * DEG2RAD).toFixed(4)}</td>
+                                      </tr>
+                                    )}
+                                    {!hasQuat && !hasEuler && (
+                                      <tr><td colSpan={2} style={{ color: '#475569' }}>no rotation data</td></tr>
+                                    )}
+                                    {sock.scale && (
+                                      <tr>
+                                        <td style={{ color: '#475569', paddingRight: 8 }}>scale</td>
+                                        <td>{_fmtNum(sock.scale.x)} {_fmtNum(sock.scale.y)} {_fmtNum(sock.scale.z)}</td>
+                                      </tr>
+                                    )}
+                                  </tbody>
+                                </table>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* ── Raw JSON (collapsed) ── */}
+                    <details style={{ marginTop: 6 }}>
+                      <summary style={{ fontSize: 9, color: '#475569', cursor: 'pointer' }}>Raw JSON response</summary>
+                      <pre style={{ fontSize: 8, color: '#64748b', fontFamily: 'monospace', maxHeight: 160, overflowY: 'auto', background: '#020617', borderRadius: 4, padding: 6, marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                        {JSON.stringify(dd, null, 2)}
+                      </pre>
+                    </details>
+                  </div>
+                );
+              })()}
+
+              {!socketDebugData && (
+                <div style={{ fontSize: 11, color: '#475569', padding: '6px 0' }}>
+                  Select a socket layout above and click "Test Read from UE" to inspect socket data.
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sequence video preview (plays through all clips with video) */}
           {seqPlaying && previewVideoSrc && (
@@ -1954,71 +3749,1592 @@ export default function AnimationViewerView() {
                 <span>Add animations from the Catalog to build a stitch sequence.</span>
                 <span style={{ fontSize: 12 }}>Click "+ Seq" on any animation entry, or use "Add All to Seq" on an ARK.</span>
               </div>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 24, padding: '8px 4px 8px', minHeight: 110 }}>
+            ) : !isMultiLane ? (
+              <div ref={seqContainerRef} style={{ display: 'flex', alignItems: 'flex-start', gap: 0, padding: '8px 4px 8px', minHeight: 110 }}>
                 {sequence.map(function(clip, idx) {
+                  var showDropBefore = dragFrom >= 0 && dragOver === idx && dragFrom !== idx && dragOver !== dragFrom + 1;
                   return (
-                    <SequenceClip key={clip.clipId} clip={clip} index={idx} total={sequence.length}
-                      onRemove={function(i) { setSequence(function(prev) { return prev.filter(function(_, j) { return j !== i; }); }); }}
-                      onDragStart={handleSeqDragStart}
-                      onDragOver={handleSeqDragOver}
-                      isDragging={dragFrom === idx}
-                      isDropTarget={dragOver === idx && dragFrom !== idx}
-                      onAssignProp={function(clipId) { setPendingClipId(clipId); setShowPropPicker(true); if (props.length === 0 && ueStatus === 'connected') handleFetchProps(); }}
-                      onRemoveProp={handleRemoveProp}
-                    />
+                    <React.Fragment key={clip.clipId}>
+                      {showDropBefore && (
+                        <div style={{ width: 4, minHeight: 100, borderRadius: 3, background: '#7c3aed', margin: '0 4px', flexShrink: 0, transition: 'all 0.12s ease', boxShadow: '0 0 8px #7c3aed66' }} />
+                      )}
+                      <div data-seq-card="" style={{ flexShrink: 0, margin: '0 12px' }}>
+                        <SequenceClip clip={clip} index={idx} total={sequence.length}
+                          showConnector={idx < sequence.length - 1}
+                          showCharacterLabel={false}
+                          onRemove={function(i) { setSequence(function(prev) { return prev.filter(function(_, j) { return j !== i; }); }); }}
+                          onDragStart={handleSeqDragStart}
+                          onDragHover={handleSeqDragHover}
+                          isDragging={dragFrom === idx}
+                          isDropTarget={false}
+                          onAssignProp={function(clipId) { setPendingClipId(clipId); setShowPropPicker(true); if (props.length === 0 && ueStatus === 'connected') handleFetchProps(); }}
+                          onRemoveProp={handleRemoveProp}
+                        />
+                      </div>
+                    </React.Fragment>
+                  );
+                })}
+                {dragFrom >= 0 && dragOver === sequence.length && (
+                  <div style={{ width: 4, minHeight: 100, borderRadius: 3, background: '#7c3aed', margin: '0 4px', flexShrink: 0, transition: 'all 0.12s ease', boxShadow: '0 0 8px #7c3aed66' }} />
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 0, minHeight: 110 }}>
+                {laneKeys.map(function(lk) {
+                  var lane = sequenceLanes[lk];
+                  return (
+                    <div key={lk} style={{
+                      display: 'flex',
+                      borderBottom: '1px solid #1e293b',
+                      paddingBottom: 10,
+                      marginBottom: 8,
+                    }}>
+                      <div style={{
+                        width: 100, flexShrink: 0, fontSize: 11, fontWeight: 600, color: '#94a3b8',
+                        paddingTop: 10, paddingRight: 8, alignSelf: 'flex-start',
+                      }}>
+                        {lane.label}
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 0, overflowX: 'auto', flex: 1, padding: '8px 4px 8px' }}>
+                        {lane.clips.map(function(clip, li) {
+                          var globalIdx = sequence.findIndex(function(c) { return c.clipId === clip.clipId; });
+                          var isLastInLane = li === lane.clips.length - 1;
+                          var showDropBefore = dragFrom >= 0 && dragOver === globalIdx && dragFrom !== globalIdx && dragOver !== dragFrom + 1;
+                          return (
+                            <React.Fragment key={clip.clipId}>
+                              {showDropBefore && (
+                                <div style={{ width: 4, minHeight: 100, borderRadius: 3, background: '#7c3aed', margin: '0 4px', flexShrink: 0, boxShadow: '0 0 8px #7c3aed66' }} />
+                              )}
+                              <div data-seq-card="" style={{ flexShrink: 0, margin: '0 12px' }}>
+                                <SequenceClip clip={clip} index={globalIdx} total={sequence.length}
+                                  showConnector={!isLastInLane}
+                                  showCharacterLabel={true}
+                                  onRemove={function(i) { setSequence(function(prev) { return prev.filter(function(_, j) { return j !== i; }); }); }}
+                                  onDragStart={handleSeqDragStart}
+                                  onDragHover={handleSeqDragHover}
+                                  isDragging={dragFrom === globalIdx}
+                                  isDropTarget={false}
+                                  onAssignProp={function(clipId) { setPendingClipId(clipId); setShowPropPicker(true); if (props.length === 0 && ueStatus === 'connected') handleFetchProps(); }}
+                                  onRemoveProp={handleRemoveProp}
+                                />
+                              </div>
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    </div>
                   );
                 })}
               </div>
             )}
           </div>
 
-          {/* Prop picker modal */}
-          {showPropPicker && (
-            <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-              <div style={{ background: '#1e293b', borderRadius: 10, border: '1px solid #334155', width: 420, maxHeight: 480, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                <div style={{ padding: '12px 16px', borderBottom: '1px solid #334155', display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 13 }}>Assign Prop</span>
-                  <div style={{ flex: 1 }} />
-                  <button onClick={function() { setShowPropPicker(false); setPendingClipId(null); }}
-                    style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 18 }}>×</button>
-                </div>
-                <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
-                  <input value={propSearch} onChange={function(e) { setPropSearch(e.target.value); }}
-                    placeholder="Search props…"
-                    style={{ width: '100%', background: '#0f172a', border: '1px solid #334155', borderRadius: 5, color: '#e2e8f0', padding: '6px 10px', fontSize: 12 }} />
-                </div>
-                <div style={{ flex: 1, overflowY: 'auto' }}>
-                  {ueStatus !== 'connected' ? (
-                    <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
-                      Connect UE to browse props.<br />
-                      <button onClick={handleFetchProps} style={{ ...S.btn('ghost'), marginTop: 10 }}>⬡ Fetch Props from UE</button>
-                    </div>
-                  ) : props.length === 0 ? (
-                    <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
-                      <button onClick={handleFetchProps} style={S.btn('ghost')}>⬡ Fetch Props from UE</button>
-                    </div>
-                  ) : (
-                    (propSearch ? props.filter(function(p) { return p.name.toLowerCase().includes(propSearch.toLowerCase()); }) : props)
-                      .map(function(p) {
-                        return (
-                          <div key={p.path} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', borderBottom: '1px solid #0f172a', cursor: 'pointer' }}
-                            onMouseEnter={function(e) { e.currentTarget.style.background = '#263148'; }}
-                            onMouseLeave={function(e) { e.currentTarget.style.background = 'none'; }}>
-                            <span style={{ flex: 1, fontSize: 12, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
-                            <span style={{ fontSize: 10, color: '#64748b', background: '#0f172a', borderRadius: 3, padding: '1px 5px', flexShrink: 0 }}>{p.type === 'SkeletalMesh' ? 'SK' : 'SM'}</span>
-                            <button onClick={function() { handleAssignProp(pendingClipId, p.path, p.name); }}
-                              style={{ ...S.btn('primary'), fontSize: 11, padding: '3px 10px' }}>Assign</button>
-                          </div>
-                        );
-                      })
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       )}
+
+      {/* 3D Viewer tab — always mounted so iframe + Three.js state persist across tab switches */}
+      <div style={{ flex: 1, display: tab === 'viewer' ? 'flex' : 'none', overflow: 'hidden' }}>
+          {/* ── Left scene panel ── */}
+          <div style={{ width: 240, borderRight: '1px solid #1e293b', display: 'flex', flexDirection: 'column', overflow: 'hidden', background: '#111827', flexShrink: 0 }}>
+            <div style={{ overflowY: 'auto', flex: 1, padding: '10px 10px 6px' }}>
+
+              {/* Character */}
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ fontSize: 10, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 6 }}>Character</div>
+
+                {/* Loaded character badge */}
+                {viewerCharacter ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#1e293b', borderRadius: 6, padding: '6px 8px', border: '1px solid #334155', marginBottom: 6 }}>
+                    <span style={{ fontSize: 11, color: '#e2e8f0', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{viewerCharacter.name}</span>
+                    <button onClick={function() {
+                      setViewerCharacter(null);
+                      setViewerCharOptions(null);
+                      setViewerLoadedLayers([]);
+                      setViewerSkeletonReady(false);
+                      setViewerSkeletonVisible(false);
+                      setViewerCharSelected(false);
+                      viewerSend({ type: 'LOAD_CHARACTER', name: '', arrayBuffer: new ArrayBuffer(0) });
+                    }} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: 14, lineHeight: 1, padding: '0 2px' }} title="Remove character">×</button>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: '#475569', padding: '2px 0 4px' }}>No character loaded.</div>
+                )}
+
+                {/* Character transform + skeleton controls */}
+                {viewerCharacter && (<>
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 6 }}>
+                    <button
+                      onClick={function() {
+                        if (viewerCharSelected) {
+                          viewerSend({ type: 'DESELECT_ALL' });
+                        } else {
+                          viewerSend({ type: 'SELECT_CHARACTER' });
+                        }
+                      }}
+                      title={viewerCharSelected ? 'Deselect character (hide gizmo)' : 'Select character to move/rotate/scale'}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: viewerCharSelected ? '#1c3026' : '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid ' + (viewerCharSelected ? '#22c55e' : '#334155'),
+                        color: viewerCharSelected ? '#4ade80' : '#64748b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span style={{ fontSize: 12 }}>{viewerCharSelected ? '\u2714' : '\u271A'}</span>
+                      <span>{viewerCharSelected ? 'Gizmo On' : 'Select'}</span>
+                    </button>
+                    {viewerSkeletonReady && (
+                      <button
+                        onClick={function() { viewerSend({ type: 'TOGGLE_SKELETON' }); }}
+                        title={viewerSkeletonVisible ? 'Hide bone overlay' : 'Show bone overlay'}
+                        style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                          background: viewerSkeletonVisible ? '#1e3a5f' : '#1e293b', borderRadius: 4,
+                          padding: '5px 6px', border: '1px solid ' + (viewerSkeletonVisible ? '#3b82f6' : '#334155'),
+                          color: viewerSkeletonVisible ? '#60a5fa' : '#64748b', cursor: 'pointer',
+                          fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                        <span style={{ fontSize: 11 }}>\u2620</span>
+                        <span>{viewerSkeletonVisible ? 'Bones On' : 'Bones'}</span>
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 6 }}>
+                    <button
+                      onClick={function() { viewerSend({ type: 'SKINNING_DIAGNOSTIC' }); }}
+                      title="Analyze skinning data: sentinel verts, zero-weight verts, bone assignments"
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid #334155',
+                        color: '#f59e0b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span style={{ fontSize: 11 }}>?</span>
+                      <span>Skinning Report</span>
+                    </button>
+                    <button
+                      onClick={function() {
+                        viewerSend({ type: 'FREEZE_TPOSE', enabled: !frozenTpose });
+                      }}
+                      title={frozenTpose ? 'Resume animation (unfreeze)' : 'Freeze at T-pose to check static skinning'}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: frozenTpose ? '#3b1818' : '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid ' + (frozenTpose ? '#ef4444' : '#334155'),
+                        color: frozenTpose ? '#f87171' : '#64748b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span style={{ fontSize: 11 }}>{frozenTpose ? '\u25B6' : '\u2744'}</span>
+                      <span>{frozenTpose ? 'Unfreeze' : 'T-Pose'}</span>
+                    </button>
+                    <button
+                      onClick={function() { viewerSend({ type: 'TOGGLE_SKINNING' }); }}
+                      title={skinningDisabled
+                        ? 'Re-enable GPU skinning (bone transforms applied)'
+                        : 'Disable GPU skinning to see raw geometry without bone transforms'}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: skinningDisabled ? '#1a1a2e' : '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid ' + (skinningDisabled ? '#8b5cf6' : '#334155'),
+                        color: skinningDisabled ? '#a78bfa' : '#64748b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span>{skinningDisabled ? 'Raw' : 'Skin'}</span>
+                    </button>
+                    <button
+                      onClick={function() {
+                        var next = !vanillaMode;
+                        viewerSend({ type: 'SET_VANILLA_MODE', enabled: next });
+                        setVanillaMode(next);
+                      }}
+                      title={vanillaMode
+                        ? 'Vanilla ON: Zero processing, original GLB data. Re-load character to apply.'
+                        : 'Enable vanilla mode: skip all processing, use raw GLB data. Re-load character to apply.'}
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: vanillaMode ? '#1a2e1a' : '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid ' + (vanillaMode ? '#22c55e' : '#334155'),
+                        color: vanillaMode ? '#4ade80' : '#64748b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span>{vanillaMode ? 'Vanilla' : 'Normal'}</span>
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4, marginBottom: 6 }}>
+                    <button
+                      onClick={function() { viewerSend({ type: 'DUMP_SKINNING_STATE', label: 'manual-dump' }); }}
+                      title="Dump current skinning state"
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid #334155',
+                        color: '#c084fc', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span>Dump State</span>
+                    </button>
+                    <button
+                      onClick={function() {
+                        var lines = [];
+                        lines.push('=== Animation Viewer Debug Export ===');
+                        lines.push('Time: ' + new Date().toISOString());
+                        lines.push('Character: ' + (viewerCharacter ? viewerCharacter.name : 'none'));
+                        lines.push('Anims loaded: ' + viewerAnims.length);
+                        if (viewerAnims.length > 0) {
+                          viewerAnims.forEach(function(a) { lines.push('  - ' + a.name); });
+                        }
+                        lines.push('');
+
+                        var hasVerdict = false;
+                        skinningDebugReports.forEach(function(rpt) {
+                          if (rpt.verdict) {
+                            hasVerdict = true;
+                            lines.push('>>> VERDICT [' + rpt.label + ']: ' + rpt.verdict.summary);
+                            lines.push('    Full skin transform: ' + (rpt.verdict.fullSkinTransformOk ? 'OK' : 'FAILED'));
+                            lines.push('    Vertex positions: ' + (rpt.verdict.vertexPositionOk ? 'OK' : 'FAILED'));
+                          } else if (rpt.label === 'first-anim-frame' && rpt.vertexVerification) {
+                            hasVerdict = true;
+                            lines.push('>>> ANIMATED FRAME [' + rpt.label + ']: vertex displacement from bind-pose is expected');
+                          }
+                        });
+                        if (hasVerdict) lines.push('');
+
+                        // Skinning report summary
+                        if (skinningReport) {
+                          lines.push('[Skinning Report]');
+                          lines.push('Meshes: ' + skinningReport.meshCount + '  Verts: ' + skinningReport.totalVerts);
+                          lines.push('Sentinel: ' + skinningReport.totalSentinel + '  ZeroWt: ' + skinningReport.totalZeroWeight +
+                            (skinningReport.totalRenormalized ? '  Renormalized: ' + skinningReport.totalRenormalized : ''));
+                          lines.push('Scale: ' + (skinningReport.scaleApplied ? skinningReport.scaleFactor.toFixed(4) : 'none'));
+                          if (skinningReport.meshes) {
+                            skinningReport.meshes.forEach(function(m) {
+                              lines.push('  ' + m.name + ': ' + m.vertexCount + ' verts, ' + m.boneCount + ' bones' +
+                                (m.isStatic ? ' [STATIC]' : ''));
+                            });
+                          }
+                          lines.push('');
+                        }
+                        // Track report summary
+                        if (animTrackReport) {
+                          lines.push('[Track Report]');
+                          lines.push('Tracks: ' + animTrackReport.totalTracks + '  Bound: ' + animTrackReport.bound + '  Unbound: ' + animTrackReport.unbound);
+                          lines.push('Pos: ' + animTrackReport.positionTracks + '  Rot: ' + animTrackReport.rotationTracks + '  Scale: ' + animTrackReport.scaleTracks);
+                          if (animTrackReport.positionTracksStripped) lines.push('Pos stripped: ' + animTrackReport.positionTracksStripped);
+                          if (animTrackReport.positionTracksRetargeted) lines.push('Pos retargeted: ' + animTrackReport.positionTracksRetargeted);
+                          lines.push('');
+                        }
+                        // Debug reports
+                        skinningDebugReports.forEach(function(rpt) {
+                          // Multi-slot reports (from dumpSlotSkinningState)
+                          if (rpt.isMultiSlot && rpt.slots) {
+                            lines.push('[' + rpt.label + '] MULTI-SLOT (' + rpt.slotCount + ' slots)');
+                            rpt.slots.forEach(function(slot) {
+                              lines.push('');
+                              lines.push('  --- Slot ' + slot.slotId + ' ---');
+                              lines.push('  Playing: ' + slot.playing + '  Queue: ' + slot.animQueueLength);
+                              if (slot.animNames && slot.animNames.length > 0) {
+                                lines.push('  Anims: ' + slot.animNames.join(' → '));
+                              }
+                              lines.push('  Mixer time: ' + (slot.mixerTime != null ? slot.mixerTime.toFixed(3) : 'n/a'));
+                              lines.push('  Root position: ' + slot.rootPosition + '  scale: ' + slot.rootScale);
+                              if (slot.verdict) {
+                                lines.push('  VERDICT: ' + slot.verdict.summary);
+                              }
+                              (slot.meshes || []).forEach(function(m) {
+                                lines.push('  ' + m.name + ' (' + m.vertexCount + ' verts, ' + m.boneCount + ' bones) bindMode=' + m.bindMode);
+                                lines.push('    worldPos: ' + m.meshWorldPos);
+                                var fsc = m.fullSkinCheck;
+                                if (fsc) lines.push('    Full shader: ' + fsc.bad + '/' + fsc.total + ' bad' + (fsc.worst ? ' worst: ' + fsc.worst + ' err=' + fsc.worstErr.toFixed(4) : ''));
+                                if (m.keyBones) {
+                                  m.keyBones.forEach(function(kb) {
+                                    lines.push('    ' + kb.name + '[' + kb.idx + '] world=' + kb.worldPos + ' shaderErr=' + kb.fullShaderErr);
+                                  });
+                                }
+                                if (m.sampleVerts) {
+                                  m.sampleVerts.forEach(function(sv) {
+                                    lines.push('    v' + sv.vi + ': wt=[' + sv.weights.join(',') + '] sum=' + sv.weightSum);
+                                  });
+                                }
+                              });
+                              if (slot.vertexVerification) {
+                                var vv = slot.vertexVerification;
+                                lines.push('  Vertex verify: ' + (vv.animated ? 'animated (displacement expected)' : vv.allPass ? 'ALL PASS' : 'FAIL maxErr=' + vv.maxError.toFixed(6)));
+                              }
+                            });
+                            lines.push('');
+                            return;
+                          }
+                          // Stitch timeline / generic lines reports
+                          if (rpt.lines && rpt.lines.length > 0) {
+                            lines.push('[' + rpt.label + ']' + (rpt.title ? ' ' + rpt.title : ''));
+                            rpt.lines.forEach(function(l) { lines.push('  ' + l); });
+                            lines.push('');
+                            if (rpt.label !== 'transition-boundary') return;
+                          }
+                          // Transition boundary reports
+                          if (rpt.label === 'transition-boundary' && rpt.transitions) {
+                            lines.push('[transition-boundary] at t=' + rpt.globalTime);
+                            rpt.transitions.forEach(function(tr) {
+                              lines.push('  Slot ' + tr.slotId + ': clip ' + tr.fromClip + ' → ' + tr.toClip + ' at boundary=' + tr.boundary + 's pos=' + tr.rootPos);
+                              (tr.activeAnims || []).forEach(function(aa) {
+                                lines.push('    ' + aa.name + ': t=' + aa.time + ' w=' + aa.weight);
+                              });
+                            });
+                            lines.push('');
+                            return;
+                          }
+                          lines.push('[' + rpt.label + ']');
+                          if (rpt.note) lines.push('NOTE: ' + rpt.note);
+                          if (rpt.mismatches) {
+                            if (rpt.retargetCount) lines.push('Retargeted ' + rpt.retargetCount + ' position track(s) to character proportions');
+                            if (rpt.mismatches.length === 0) {
+                              lines.push('No scale mismatch after retargeting');
+                            } else {
+                              rpt.mismatches.forEach(function(mm) {
+                                lines.push(mm.bone + ': anim=' + mm.animPos + ' char=' + mm.charPos + ' ratio=' + mm.ratio);
+                              });
+                            }
+                          }
+                          if (rpt.bones) {
+                            lines.push('Bone state (first anim frame):');
+                            lines.push('bone | localPos | bindPos | worldPos | shaderTx | err (full shader) | rawErr (bone*IBM only)');
+                            rpt.bones.forEach(function(b) {
+                              lines.push(b.name + ' | ' + b.localPos + ' | ' + (b.bindPos || 'n/a') + ' | ' + b.worldPos +
+                                ' | ' + b.skinTranslation + ' mag=' + b.skinTranslationMag +
+                                ' | ' + b.err + (b.rawErr ? ' | raw=' + b.rawErr : ''));
+                            });
+                          }
+                          if (rpt.meshes) {
+                            rpt.meshes.forEach(function(m) {
+                              lines.push(m.name + ' (' + m.vertexCount + ' verts, ' + m.boneCount + ' bones)');
+                              lines.push('  bindMode: ' + m.bindMode);
+                              lines.push('  bindMatrix: ' + m.bindMatrix);
+                              lines.push('  bindMatrixInverse: ' + m.bindMatrixInverse);
+                              lines.push('  meshWorldPos: ' + m.meshWorldPos);
+                              var ibc = m.ibmIdentityCheck;
+                              if (ibc) lines.push('  IBM identity check (intermediate bone*IBM vs I): ' +
+                                ibc.bad + '/' + ibc.total + ' bad' + (ibc.worst ? ' worst: ' + ibc.worst + ' err=' + ibc.worstErr.toFixed(4) : ''));
+                              var fsc = m.fullSkinCheck;
+                              if (fsc) lines.push('  Full shader check (bindMatInv * bone*IBM * bindMat vs I): ' +
+                                fsc.bad + '/' + fsc.total + ' bad' + (fsc.worst ? ' worst: ' + fsc.worst + ' err=' + fsc.worstErr.toFixed(4) : ''));
+                              var uc = m.uniformityCheck;
+                              if (uc) lines.push('  Uniformity (all bones same?): ' +
+                                (uc.nonUniform === 0 ? 'UNIFORM (all ' + uc.total + ' match ' + uc.refBone + ')' : uc.nonUniform + '/' + uc.total + ' inconsistent') +
+                                (uc.worstBone ? ' worst: ' + uc.worstBone + ' dev=' + uc.worstDeviation.toFixed(4) : ''));
+                              if (m.weightFormat) {
+                                lines.push('  Weight format: ' + m.weightFormat.type +
+                                  (m.weightFormat.normalized ? ' (normalized — GPU divides by ' + (m.weightFormat.bytesPerElement === 1 ? '255' : '65535') + ')' : ' (float)'));
+                              }
+                              if (m.keyBones && m.keyBones.length > 0) {
+                                lines.push('  Key Bones:');
+                                lines.push('  name | localPos | worldPos | ibmBindPos | B*IBM err | fullShaderErr');
+                                m.keyBones.forEach(function(kb) {
+                                  lines.push('  ' + kb.name + '[' + kb.idx + '] | ' + kb.localPos + ' | ' + kb.worldPos +
+                                    ' | ' + kb.ibmBindPos + ' | ' + kb.boneTimesIBM_err +
+                                    (kb.fullShaderErr ? ' | shader=' + kb.fullShaderErr : ''));
+                                });
+                              }
+                              if (m.sampleVerts && m.sampleVerts.length > 0) {
+                                lines.push('  Sample Verts (weights shown as GPU-visible normalized [0-1]):');
+                                m.sampleVerts.forEach(function(sv) {
+                                  lines.push('  v' + sv.vi + ': idx=[' + sv.indices.join(',') + '] wt=[' + sv.weights.join(',') +
+                                    '] sum=' + sv.weightSum + ' bones=[' + sv.boneNames.join(',') + ']');
+                                });
+                              }
+                            });
+                          }
+                          if (rpt.vertexVerification) {
+                            var vv = rpt.vertexVerification;
+                            if (vv.animated) {
+                              lines.push('[Vertex Positions (animated)] displacement from bind-pose (expected during animation):');
+                            } else {
+                              lines.push('[Vertex Position Verification] ' + (vv.allPass ? 'ALL PASS' : 'FAILED — maxErr=' + vv.maxError.toFixed(6)));
+                            }
+                            if (vv.verts) {
+                              vv.verts.forEach(function(v) {
+                                var statusStr = vv.animated ? ('disp=' + v.error) : (v.pass ? 'OK' : 'FAIL');
+                                lines.push('  ' + v.mesh + ' v' + v.vi + ' (' + v.bone + '): expected=' + v.expected +
+                                  ' actual=' + v.actual + ' err=' + v.error + ' wSum=' + v.weightSum + ' ' + statusStr);
+                                if (v.debugIndices) {
+                                  lines.push('    bones=[' + v.debugBoneNames.join(',') + '] idx=[' + v.debugIndices.join(',') +
+                                    '] wt=[' + v.debugWeights.join(',') + ']');
+                                }
+                              });
+                            }
+                          }
+                          lines.push('');
+                        });
+                        var text = lines.join('\n');
+                        if (navigator.clipboard && navigator.clipboard.writeText) {
+                          navigator.clipboard.writeText(text).then(function() {
+                            alert('Debug info copied to clipboard (' + lines.length + ' lines)');
+                          });
+                        } else {
+                          var ta = document.createElement('textarea');
+                          ta.value = text;
+                          document.body.appendChild(ta);
+                          ta.select();
+                          document.execCommand('copy');
+                          document.body.removeChild(ta);
+                          alert('Debug info copied to clipboard (' + lines.length + ' lines)');
+                        }
+                      }}
+                      title="Copy essential debug info to clipboard"
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: '#1a2332', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid #3b82f6',
+                        color: '#60a5fa', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span>Copy Debug</span>
+                    </button>
+                    <button
+                      onClick={function() { setSkinningDebugReports([]); }}
+                      title="Clear all debug reports"
+                      style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5,
+                        background: '#1e293b', borderRadius: 4,
+                        padding: '5px 6px', border: '1px solid #334155',
+                        color: '#64748b', cursor: 'pointer',
+                        fontSize: 10, fontWeight: 600, transition: 'all 150ms ease' }}>
+                      <span>Clear</span>
+                    </button>
+                  </div>
+                </>)}
+
+                {/* Vanilla Diagnostic Panel */}
+                {vanillaDiag && (
+                  <div style={{ marginBottom: 6, background: '#0f172a', borderRadius: 6,
+                    border: '1px solid #22c55e', padding: 8 }}>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#4ade80', textTransform: 'uppercase',
+                      letterSpacing: '0.06em', marginBottom: 4 }}>
+                      GLB Consistency Check (Vanilla Mode)
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px', fontSize: 9 }}>
+                      <span style={{ color: '#94a3b8' }}>Bones checked:</span>
+                      <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{vanillaDiag.totalBones}</span>
+                      <span style={{ color: '#94a3b8' }}>Deviate from identity:</span>
+                      <span style={{ color: vanillaDiag.badBones > 0 ? '#f87171' : '#4ade80', fontWeight: 600 }}>
+                        {vanillaDiag.badBones}
+                      </span>
+                      <span style={{ color: '#94a3b8' }}>Worst bone:</span>
+                      <span style={{ color: '#fbbf24', fontWeight: 600 }}>
+                        {vanillaDiag.worstBone} (err={vanillaDiag.worstError ? vanillaDiag.worstError.toFixed(4) : '?'})
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 8, color: vanillaDiag.badBones > 0 ? '#f87171' : '#4ade80', marginTop: 4 }}>
+                      {vanillaDiag.badBones > 0
+                        ? 'GLB data is INCONSISTENT: bone hierarchy does not match inverseBindMatrices. The GLB export is the root cause.'
+                        : 'GLB data is CONSISTENT: bone hierarchy matches inverseBindMatrices. Problem is in post-load processing.'}
+                    </div>
+                  </div>
+                )}
+
+                {/* Skinning Report Panel */}
+                {skinningReport && skinningReportOpen && (
+                  <div style={{ marginBottom: 6, background: '#0f172a', borderRadius: 6,
+                    border: '1px solid #334155', padding: 8, maxHeight: 350, overflowY: 'auto' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <span style={{ fontSize: 10, fontWeight: 700, color: '#f59e0b', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                        Skinning Report
+                      </span>
+                      <button onClick={function() { setSkinningReportOpen(false); }}
+                        style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12, padding: '0 2px' }}>
+                        {'\u2715'}
+                      </button>
+                    </div>
+
+                    {skinningReport.error ? (
+                      <div style={{ color: '#f87171', fontSize: 10 }}>{skinningReport.error}</div>
+                    ) : (
+                      <div>
+                        {/* Summary */}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px 10px', fontSize: 9, marginBottom: 6 }}>
+                          <span style={{ color: '#94a3b8' }}>Meshes:</span>
+                          <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{skinningReport.meshCount}</span>
+                          <span style={{ color: '#94a3b8' }}>Total verts:</span>
+                          <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{skinningReport.totalVerts.toLocaleString()}</span>
+                          <span style={{ color: '#94a3b8' }}>Sentinel verts:</span>
+                          <span style={{ color: skinningReport.totalSentinel > 0 ? '#f87171' : '#4ade80', fontWeight: 600 }}>
+                            {skinningReport.totalSentinel.toLocaleString()}
+                            {skinningReport.totalVerts > 0 && (' (' + (100 * skinningReport.totalSentinel / skinningReport.totalVerts).toFixed(1) + '%)')}
+                          </span>
+                          <span style={{ color: '#94a3b8' }}>Zero-weight verts:</span>
+                          <span style={{ color: skinningReport.totalZeroWeight > 0 ? '#fbbf24' : '#4ade80', fontWeight: 600 }}>
+                            {skinningReport.totalZeroWeight.toLocaleString()}
+                          </span>
+                          <span style={{ color: '#94a3b8' }}>Valid verts:</span>
+                          <span style={{ color: '#4ade80', fontWeight: 600 }}>{skinningReport.totalValid.toLocaleString()}</span>
+                          <span style={{ color: '#94a3b8' }}>Bone-0 dominant:</span>
+                          <span style={{ color: skinningReport.totalBone0Dominant > 100 ? '#f87171' : '#e2e8f0', fontWeight: 600 }}>
+                            {skinningReport.totalBone0Dominant.toLocaleString()}
+                          </span>
+                          {skinningReport.totalRenormalized > 0 && (
+                            <>
+                              <span style={{ color: '#94a3b8' }}>Renormalized:</span>
+                              <span style={{ color: '#a78bfa', fontWeight: 600 }}>
+                                {skinningReport.totalRenormalized.toLocaleString()} verts (weights rescaled to sum=1.0)
+                              </span>
+                            </>
+                          )}
+                          <span style={{ color: '#94a3b8' }}>Scale applied:</span>
+                          <span style={{ color: skinningReport.scaleApplied ? '#fbbf24' : '#e2e8f0', fontWeight: 600 }}>
+                            {skinningReport.scaleApplied ? ('Yes (' + skinningReport.scaleFactor.toFixed(4) + ')') : 'No (1.0)'}
+                          </span>
+                        </div>
+
+                        {/* Pre-pass census (before repair) */}
+                        {skinningReport.preCensus && (
+                          <div style={{ background: '#1e293b', borderRadius: 4, padding: '4px 6px', marginBottom: 6 }}>
+                            <div style={{ fontSize: 8, fontWeight: 700, color: '#94a3b8', textTransform: 'uppercase',
+                              letterSpacing: '0.06em', marginBottom: 2 }}>Before Repair (raw GLB)</div>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1px 10px', fontSize: 9 }}>
+                              <span style={{ color: '#94a3b8' }}>Raw sentinel:</span>
+                              <span style={{ color: '#f87171', fontWeight: 600 }}>
+                                {skinningReport.preCensus.sentinel.toLocaleString()}
+                                {skinningReport.preCensus.total > 0 &&
+                                  (' (' + (100 * skinningReport.preCensus.sentinel / skinningReport.preCensus.total).toFixed(1) + '%)')}
+                              </span>
+                              <span style={{ color: '#94a3b8' }}>Raw zero-wt:</span>
+                              <span style={{ color: '#fbbf24', fontWeight: 600 }}>
+                                {skinningReport.preCensus.zeroWeight.toLocaleString()}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Per-mesh details */}
+                        <div style={{ fontSize: 9, fontWeight: 700, color: '#475569', textTransform: 'uppercase',
+                          letterSpacing: '0.06em', marginBottom: 3, borderTop: '1px solid #1e293b', paddingTop: 4 }}>
+                          Per-Mesh Breakdown
+                        </div>
+                        {skinningReport.meshes.map(function(m) {
+                          var hasProblem = m.sentinelCount > 0 || m.zeroWeightCount > 0 || m.bone0DominantCount > 50;
+                          return (
+                            <div key={m.index} style={{ marginBottom: 5, padding: '4px 5px', borderRadius: 4,
+                              background: hasProblem ? '#1c1207' : '#0f172a',
+                              border: '1px solid ' + (hasProblem ? '#78350f' : '#1e293b') }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                  {/* Mesh visibility toggle */}
+                                  <button
+                                    onClick={function() { viewerSend({ type: 'TOGGLE_MESH', meshIndex: m.index }); }}
+                                    title={m.visible ? 'Hide this mesh' : 'Show this mesh'}
+                                    style={{ width: 16, height: 16, borderRadius: 3, border: '1px solid #334155',
+                                      background: m.visible ? '#1e293b' : '#0f172a',
+                                      color: m.visible ? '#4ade80' : '#334155',
+                                      cursor: 'pointer', fontSize: 9, padding: 0,
+                                      display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                    {m.visible ? '\u25C9' : '\u25CB'}
+                                  </button>
+                                  <span style={{ color: '#e2e8f0', fontWeight: 600, fontSize: 9 }}>
+                                    {m.name}
+                                  </span>
+                                </div>
+                                <span style={{ color: '#64748b', fontSize: 8 }}>
+                                  {m.vertexCount.toLocaleString()} verts
+                                  {m.isSkinned ? ' \u00B7 ' + m.boneCount + ' bones' : ' \u00B7 static'}
+                                </span>
+                              </div>
+                              {m.isSkinned && (m.sentinelCount > 0 || m.zeroWeightCount > 0 || m.bone0DominantCount > 0) && (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                                  {m.sentinelCount > 0 && (
+                                    <span style={{ fontSize: 8, padding: '1px 4px', borderRadius: 3,
+                                      background: '#7f1d1d', color: '#fca5a5' }}>
+                                      sentinel: {m.sentinelCount}
+                                    </span>
+                                  )}
+                                  {m.zeroWeightCount > 0 && (
+                                    <span style={{ fontSize: 8, padding: '1px 4px', borderRadius: 3,
+                                      background: '#78350f', color: '#fde68a' }}>
+                                      zero-wt: {m.zeroWeightCount}
+                                    </span>
+                                  )}
+                                  {m.bone0DominantCount > 0 && (
+                                    <span style={{ fontSize: 8, padding: '1px 4px', borderRadius: 3,
+                                      background: '#1e3a5f', color: '#93c5fd' }}>
+                                      bone0: {m.bone0DominantCount}
+                                    </span>
+                                  )}
+                                  {m.identityInverseCount > 0 && (
+                                    <span style={{ fontSize: 8, padding: '1px 4px', borderRadius: 3,
+                                      background: '#3b0764', color: '#d8b4fe' }}>
+                                      ident-inv: {m.identityInverseCount}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {m.topBones && m.topBones.length > 0 && (
+                                <div style={{ marginTop: 3, fontSize: 8, color: '#64748b' }}>
+                                  <span style={{ fontWeight: 600 }}>Top bones: </span>
+                                  {m.topBones.slice(0, 5).map(function(tb, i) {
+                                    return (
+                                      <span key={i}>
+                                        {i > 0 && ', '}
+                                        <span style={{ color: '#94a3b8' }}>{tb.name}</span>
+                                        <span style={{ color: '#475569' }}>({tb.count})</span>
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Animation Track Report */}
+                {animTrackReport && (
+                  <div style={{ marginBottom: 6, background: '#0f172a', borderRadius: 6,
+                    border: '1px solid #334155', padding: 8 }}>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#60a5fa', textTransform: 'uppercase',
+                      letterSpacing: '0.06em', marginBottom: 4 }}>
+                      Animation Track Binding
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '2px 10px', fontSize: 9 }}>
+                      <span style={{ color: '#94a3b8' }}>Total tracks:</span>
+                      <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{animTrackReport.totalTracks}</span>
+                      <span style={{ color: '#94a3b8' }}>Bound:</span>
+                      <span style={{ color: '#4ade80', fontWeight: 600 }}>{animTrackReport.bound}</span>
+                      <span style={{ color: '#94a3b8' }}>Unbound:</span>
+                      <span style={{ color: animTrackReport.unbound > 0 ? '#f87171' : '#4ade80', fontWeight: 600 }}>
+                        {animTrackReport.unbound}
+                      </span>
+                      <span style={{ color: '#94a3b8' }}>Position tracks:</span>
+                      <span style={{ color: animTrackReport.posTracks > 0 ? '#fbbf24' : '#e2e8f0', fontWeight: 600 }}>
+                        {animTrackReport.posTracks}
+                      </span>
+                      <span style={{ color: '#94a3b8' }}>Rotation tracks:</span>
+                      <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{animTrackReport.rotTracks}</span>
+                      <span style={{ color: '#94a3b8' }}>Scale tracks:</span>
+                      <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{animTrackReport.scaleTracks}</span>
+                      <span style={{ color: '#94a3b8' }}>Char bones:</span>
+                      <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{animTrackReport.characterBoneCount}</span>
+                      {animTrackReport.positionTracksStripped > 0 && (
+                        <>
+                          <span style={{ color: '#94a3b8' }}>Pos stripped:</span>
+                          <span style={{ color: '#4ade80', fontWeight: 600 }}>{animTrackReport.positionTracksStripped}</span>
+                        </>
+                      )}
+                      {animTrackReport.positionTracksRetargeted > 0 && (
+                        <>
+                          <span style={{ color: '#94a3b8' }}>Pos retargeted:</span>
+                          <span style={{ color: '#a78bfa', fontWeight: 600 }}>{animTrackReport.positionTracksRetargeted}</span>
+                        </>
+                      )}
+                    </div>
+                    {animTrackReport.unboundNames && animTrackReport.unboundNames.length > 0 && (
+                      <div style={{ marginTop: 4, fontSize: 8, color: '#f87171' }}>
+                        <span style={{ fontWeight: 600 }}>Unbound: </span>
+                        {animTrackReport.unboundNames.join(', ')}
+                      </div>
+                    )}
+                    {animTrackReport.posTrackSamples && animTrackReport.posTrackSamples.length > 0 && (
+                      <div style={{ marginTop: 4 }}>
+                        <div style={{ fontSize: 8, fontWeight: 600, color: '#fbbf24', marginBottom: 2 }}>
+                          Position track frame-0 values (scale check):
+                        </div>
+                        {animTrackReport.posTrackSamples.map(function(s, i) {
+                          var mag = Math.sqrt(s.x*s.x + s.y*s.y + s.z*s.z);
+                          return (
+                            <div key={i} style={{ fontSize: 8, color: '#94a3b8', fontFamily: 'monospace' }}>
+                              {s.bone}: ({s.x}, {s.y}, {s.z})
+                              <span style={{ color: mag > 10 ? '#f87171' : '#4ade80', marginLeft: 4 }}>
+                                mag={mag.toFixed(2)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Deep Skinning Debug Panel */}
+                {skinningDebugReports.length > 0 && (
+                  <div style={{ marginBottom: 6, background: '#0f172a', borderRadius: 6,
+                    border: '1px solid #c084fc', padding: 8, maxHeight: 500, overflowY: 'auto' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <span style={{ fontSize: 10, fontWeight: 700, color: '#c084fc', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                        Deep Skinning Debug ({skinningDebugReports.length} reports)
+                      </span>
+                      <button onClick={function() { setSkinningDebugReports([]); }}
+                        style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12, padding: '0 2px' }}>
+                        {'\u2715'}
+                      </button>
+                    </div>
+                    {skinningDebugReports.map(function(rpt, ri) {
+                      return (
+                        <div key={ri} style={{ marginBottom: 8, borderBottom: '1px solid #1e293b', paddingBottom: 6 }}>
+                          <div style={{ fontSize: 9, fontWeight: 700, color: '#a78bfa', marginBottom: 4 }}>
+                            [{rpt.label}]
+                          </div>
+
+                          {/* Verdict banner */}
+                          {rpt.verdict && (
+                            <div style={{ marginBottom: 6, padding: '4px 8px', borderRadius: 4,
+                              background: rpt.verdict.summary.startsWith('PASS') ? '#052e16' : rpt.verdict.summary.startsWith('WARN') ? '#422006' : '#450a0a',
+                              border: '1px solid ' + (rpt.verdict.summary.startsWith('PASS') ? '#166534' : rpt.verdict.summary.startsWith('WARN') ? '#854d0e' : '#991b1b') }}>
+                              <div style={{ fontSize: 10, fontWeight: 800,
+                                color: rpt.verdict.summary.startsWith('PASS') ? '#4ade80' : rpt.verdict.summary.startsWith('WARN') ? '#fbbf24' : '#f87171' }}>
+                                {rpt.verdict.summary}
+                              </div>
+                              <div style={{ fontSize: 8, color: '#94a3b8', marginTop: 2, display: 'flex', gap: 12 }}>
+                                <span>Full skin transform: <span style={{ color: rpt.verdict.fullSkinTransformOk ? '#4ade80' : '#f87171', fontWeight: 700 }}>
+                                  {rpt.verdict.fullSkinTransformOk ? 'OK' : 'FAILED'}</span></span>
+                                <span>Vertex positions: <span style={{ color: rpt.verdict.vertexPositionOk ? '#4ade80' : '#f87171', fontWeight: 700 }}>
+                                  {rpt.verdict.vertexPositionOk ? 'OK' : 'FAILED'}</span></span>
+                              </div>
+                            </div>
+                          )}
+
+                          {rpt.vertexVerification && (
+                            <div style={{ marginBottom: 4 }}>
+                              {rpt.vertexVerification.animated ? (
+                                <div style={{ fontSize: 8, fontWeight: 600, color: '#a78bfa', marginBottom: 2 }}>
+                                  Vertex Displacements (animated — displacement from bind-pose is expected):
+                                </div>
+                              ) : (
+                                <div style={{ fontSize: 8, fontWeight: 600,
+                                  color: rpt.vertexVerification.allPass ? '#4ade80' : '#f87171', marginBottom: 2 }}>
+                                  Vertex Position Check: {rpt.vertexVerification.allPass ? 'ALL PASS' : 'FAILED — max err=' + rpt.vertexVerification.maxError.toFixed(6)}
+                                </div>
+                              )}
+                              {rpt.vertexVerification.verts && rpt.vertexVerification.verts.map(function(v, vi) {
+                                var isAnimated = rpt.vertexVerification.animated;
+                                var lineColor = isAnimated ? '#94a3b8' : (v.pass ? '#94a3b8' : '#f87171');
+                                var statusColor = isAnimated ? '#a78bfa' : (v.pass ? '#4ade80' : '#f87171');
+                                var statusText = isAnimated ? ('disp=' + v.error) : (v.pass ? 'OK' : 'FAIL');
+                                return (
+                                  <div key={vi} style={{ fontSize: 7, fontFamily: 'monospace', color: lineColor }}>
+                                    <span style={{ color: '#64748b' }}>{v.mesh}</span>
+                                    {' v' + v.vi + ' (' + v.bone + '): '}
+                                    <span style={{ color: statusColor, fontWeight: 700 }}>
+                                      {statusText}
+                                    </span>
+                                    {' wSum=' + v.weightSum}
+                                    {(isAnimated || !v.pass) && (<span> bind={v.expected} pos={v.actual}</span>)}
+                                    {v.debugIndices && (
+                                      <div style={{ paddingLeft: 16, color: '#fbbf24', fontSize: 7 }}>
+                                        bones=[{v.debugBoneNames.join(',')}] idx=[{v.debugIndices.join(',')}] wt=[{v.debugWeights.join(',')}]
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Scale mismatch report */}
+                          {rpt.mismatches && (
+                            <div style={{ marginBottom: 4 }}>
+                              {rpt.retargetCount > 0 && (
+                                <div style={{ fontSize: 8, fontWeight: 600, color: '#a78bfa', marginBottom: 2 }}>
+                                  Retargeted {rpt.retargetCount} position track(s) to character proportions
+                                </div>
+                              )}
+                              <div style={{ fontSize: 8, fontWeight: 600, color: rpt.mismatches.length > 0 ? '#f87171' : '#4ade80' }}>
+                                {rpt.mismatches.length > 0
+                                  ? 'SCALE MISMATCH DETECTED (post-retarget) in ' + rpt.mismatches.length + ' position tracks:'
+                                  : 'No scale mismatch after retargeting'}
+                              </div>
+                              {rpt.mismatches.map(function(mm, mi) {
+                                return (
+                                  <div key={mi} style={{ fontSize: 8, fontFamily: 'monospace', color: '#f87171', marginTop: 2 }}>
+                                    <span style={{ color: '#fbbf24' }}>{mm.bone}</span>
+                                    : anim={mm.animPos} char={mm.charPos} ratio=
+                                    <span style={{ color: '#f87171', fontWeight: 700 }}>{mm.ratio}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* First anim frame bones */}
+                          {rpt.bones && (
+                            <div>
+                              <div style={{ fontSize: 8, fontWeight: 600, color: '#60a5fa', marginBottom: 2 }}>
+                                Bone state (first anim frame):
+                              </div>
+                              {rpt.note && (
+                                <div style={{ fontSize: 7, color: '#64748b', fontStyle: 'italic', marginBottom: 2 }}>{rpt.note}</div>
+                              )}
+                              <div style={{ display: 'grid', gridTemplateColumns: 'auto auto auto auto auto auto auto', gap: '1px 6px', fontSize: 7, fontFamily: 'monospace' }}>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>bone</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>localPos</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>bindPos</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>worldPos</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>shaderTx</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>err (shader)</span>
+                                <span style={{ color: '#64748b', fontWeight: 700 }}>rawErr</span>
+                                {rpt.bones.map(function(b, bi) {
+                                  var errNum = parseFloat(b.err);
+                                  var rawErrNum = b.rawErr ? parseFloat(b.rawErr) : errNum;
+                                  return (
+                                    <React.Fragment key={bi}>
+                                      <span style={{ color: '#fbbf24' }}>{b.name}</span>
+                                      <span style={{ color: '#94a3b8' }}>{b.localPos}</span>
+                                      <span style={{ color: b.bindPos !== 'n/a' ? '#a78bfa' : '#475569' }}>{b.bindPos || 'n/a'}</span>
+                                      <span style={{ color: '#94a3b8' }}>{b.worldPos}</span>
+                                      <span style={{ color: errNum > 1 ? '#f87171' : '#94a3b8' }}>
+                                        {b.skinTranslation} mag={b.skinTranslationMag}
+                                      </span>
+                                      <span style={{ color: errNum > 1 ? '#f87171' : errNum > 0.1 ? '#fbbf24' : '#4ade80', fontWeight: 700 }}>
+                                        {b.err}
+                                      </span>
+                                      <span style={{ color: rawErrNum > 1 ? '#f87171' : '#475569', fontSize: 6 }}>
+                                        {b.rawErr || b.err}
+                                      </span>
+                                    </React.Fragment>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Hierarchy dump */}
+                          {rpt.hierarchy && (
+                            <div style={{ marginBottom: 4 }}>
+                              <div style={{ fontSize: 8, fontWeight: 600, color: '#38bdf8', marginBottom: 2 }}>
+                                Scene Hierarchy (first 30 nodes):
+                              </div>
+                              {rpt.hierarchy.map(function(h, hi) {
+                                return (
+                                  <div key={hi} style={{ fontSize: 7, fontFamily: 'monospace', color: '#94a3b8' }}>
+                                    <span style={{ color: h.type.includes('SkinnedMesh') ? '#f87171' : h.type.includes('Bone') ? '#fbbf24' : '#64748b' }}>
+                                      {h.name}
+                                    </span>
+                                    <span style={{ color: '#475569' }}>{h.type}</span>
+                                    {' pos=' + h.pos + ' wPos=' + h.worldPos}
+                                    {' parent=' + h.parentName}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Multi-slot first-frame / manual reports */}
+                          {rpt.isMultiSlot && rpt.slots && (
+                            <div style={{ marginBottom: 4 }}>
+                              <div style={{ fontSize: 8, fontWeight: 700, color: '#60a5fa', marginBottom: 3 }}>
+                                Multi-Slot ({rpt.slotCount} characters) — t={rpt.globalTime || '0'}
+                              </div>
+                              {rpt.slots.map(function(slot, si) {
+                                return (
+                                  <div key={si} style={{ marginBottom: 4, padding: 4, background: '#0f172a', borderRadius: 4, border: '1px solid #1e293b' }}>
+                                    <div style={{ fontSize: 8, fontWeight: 700, color: '#fbbf24', marginBottom: 2 }}>
+                                      Slot {slot.slotId} — mixer t={slot.mixerTime || 'n/a'} — pos={slot.rootPos || 'n/a'}
+                                    </div>
+                                    {slot.activeAnims && slot.activeAnims.length > 0 && (
+                                      <div style={{ marginBottom: 2 }}>
+                                        {slot.activeAnims.map(function(aa, ai) {
+                                          return (
+                                            <div key={ai} style={{ fontSize: 7, fontFamily: 'monospace', color: '#94a3b8' }}>
+                                              {aa.name}: t={aa.time}/{aa.duration} w={aa.weight} {aa.enabled ? '' : <span style={{ color: '#f87171' }}>[disabled]</span>}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    {slot.keyBones && slot.keyBones.length > 0 && (
+                                      <div style={{ display: 'grid', gridTemplateColumns: 'auto auto auto', gap: '1px 6px', fontSize: 7, fontFamily: 'monospace' }}>
+                                        {slot.keyBones.map(function(kb, kbi) {
+                                          var errNum = parseFloat(kb.err);
+                                          return (
+                                            <React.Fragment key={kbi}>
+                                              <span style={{ color: '#fbbf24' }}>{kb.name}</span>
+                                              <span style={{ color: '#94a3b8' }}>{kb.worldPos}</span>
+                                              <span style={{ color: errNum > 1 ? '#f87171' : errNum > 0.1 ? '#fbbf24' : '#4ade80', fontWeight: 700 }}>{kb.err}</span>
+                                            </React.Fragment>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                    {slot.verdict && (
+                                      <div style={{ fontSize: 7, fontWeight: 700, marginTop: 2,
+                                        color: slot.verdict.summary.startsWith('PASS') ? '#4ade80' : slot.verdict.summary.startsWith('WARN') ? '#fbbf24' : '#f87171' }}>
+                                        {slot.verdict.summary}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Stitch timeline (frame-by-frame root+pelvis around boundaries) */}
+                          {rpt.label === 'stitch-timeline' && rpt.lines && (
+                            <div style={{ marginBottom: 4 }}>
+                              <div style={{ fontSize: 8, fontWeight: 700, color: '#22d3ee', marginBottom: 3 }}>
+                                {rpt.title || 'Stitch Timeline'}
+                              </div>
+                              <div style={{ fontFamily: 'monospace', fontSize: 7, color: '#cbd5e1', whiteSpace: 'pre', lineHeight: 1.5,
+                                background: '#0c1222', padding: 4, borderRadius: 4, border: '1px solid #164e63', maxHeight: 200, overflowY: 'auto' }}>
+                                {rpt.lines.join('\n')}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Generic lines-based reports (clip-advance etc.) */}
+                          {rpt.lines && rpt.label !== 'stitch-timeline' && (
+                            <div style={{ marginBottom: 4 }}>
+                              {rpt.title && (
+                                <div style={{ fontSize: 8, fontWeight: 700, color: '#a78bfa', marginBottom: 3 }}>
+                                  {rpt.title}
+                                </div>
+                              )}
+                              <div style={{ fontFamily: 'monospace', fontSize: 7, color: '#cbd5e1', whiteSpace: 'pre', lineHeight: 1.4,
+                                background: '#0f172a', padding: 4, borderRadius: 4 }}>
+                                {rpt.lines.join('\n')}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Transition boundary reports */}
+                          {rpt.label === 'transition-boundary' && rpt.transitions && (
+                            <div style={{ marginBottom: 4 }}>
+                              <div style={{ fontSize: 8, fontWeight: 700, color: '#fb923c', marginBottom: 3 }}>
+                                Clip Transition at t={rpt.globalTime}
+                              </div>
+                              {rpt.transitions.map(function(tr, ti) {
+                                return (
+                                  <div key={ti} style={{ marginBottom: 3, padding: 3, background: '#1a1410', borderRadius: 4, border: '1px solid #92400e44' }}>
+                                    <div style={{ fontSize: 7, fontWeight: 700, color: '#fbbf24' }}>
+                                      Slot {tr.slotId} — clip {tr.fromClip} → {tr.toClip} at boundary={tr.boundary}s — pos={tr.rootPos}
+                                    </div>
+                                    {tr.activeAnims && tr.activeAnims.map(function(aa, ai) {
+                                      return (
+                                        <div key={ai} style={{ fontSize: 7, fontFamily: 'monospace', color: '#94a3b8' }}>
+                                          {aa.name}: t={aa.time} w={aa.weight}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* Per-mesh detailed info */}
+                          {rpt.meshes && rpt.meshes.map(function(m, mi) {
+                            return (
+                              <div key={mi} style={{ marginBottom: 4, padding: 4, background: '#1e293b', borderRadius: 4 }}>
+                                <div style={{ fontSize: 8, fontWeight: 700, color: '#f59e0b', marginBottom: 2 }}>
+                                  {m.name} ({m.vertexCount} verts, {m.boneCount} bones)
+                                </div>
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1px 8px', fontSize: 7, fontFamily: 'monospace' }}>
+                                  <span style={{ color: '#94a3b8' }}>bindMode:</span>
+                                  <span style={{ color: m.bindMode === 'AttachedBindMode' ? '#4ade80' : '#f87171', fontWeight: 600 }}>{m.bindMode}</span>
+                                  <span style={{ color: '#94a3b8' }}>bindMatrix:</span>
+                                  <span style={{ color: '#e2e8f0', wordBreak: 'break-all' }}>{m.bindMatrix}</span>
+                                  <span style={{ color: '#94a3b8' }}>bindMatrixInverse:</span>
+                                  <span style={{ color: '#e2e8f0', wordBreak: 'break-all' }}>{m.bindMatrixInverse}</span>
+                                  <span style={{ color: '#94a3b8' }}>meshWorldPos:</span>
+                                  <span style={{ color: '#e2e8f0' }}>{m.meshWorldPos}</span>
+                                  <span style={{ color: '#94a3b8' }}>IBM identity check (bone*IBM vs I):</span>
+                                  <span style={{ color: m.ibmIdentityCheck.bad > 0 ? '#fbbf24' : '#4ade80', fontWeight: 600 }}>
+                                    {m.ibmIdentityCheck.bad}/{m.ibmIdentityCheck.total}
+                                    {m.ibmIdentityCheck.bad > 0 && m.ibmIdentityCheck.bad === m.ibmIdentityCheck.total
+                                      ? ' (all uniform — expected with autoFrame)'
+                                      : m.ibmIdentityCheck.bad > 0 ? ' bad' : ' OK'}
+                                    {m.ibmIdentityCheck.worst && (' worst: ' + m.ibmIdentityCheck.worst + ' err=' + m.ibmIdentityCheck.worstErr.toFixed(4))}
+                                  </span>
+                                  {m.fullSkinCheck && (<>
+                                    <span style={{ color: '#94a3b8' }}>Full shader check (bindMatInv*bone*IBM*bindMat):</span>
+                                    <span style={{ color: m.fullSkinCheck.bad > 0 ? '#f87171' : '#4ade80', fontWeight: 700 }}>
+                                      {m.fullSkinCheck.bad}/{m.fullSkinCheck.total} {m.fullSkinCheck.bad > 0 ? 'FAILED' : 'ALL PASS'}
+                                      {m.fullSkinCheck.worst && m.fullSkinCheck.bad > 0 && (' worst: ' + m.fullSkinCheck.worst + ' err=' + m.fullSkinCheck.worstErr.toFixed(4))}
+                                    </span>
+                                  </>)}
+                                  {m.uniformityCheck && (<>
+                                    <span style={{ color: '#94a3b8' }}>Uniformity (all bones same?):</span>
+                                    <span style={{ color: m.uniformityCheck.nonUniform > 0 ? '#f87171' : '#4ade80', fontWeight: 700 }}>
+                                      {m.uniformityCheck.nonUniform > 0
+                                        ? 'INCONSISTENT: ' + m.uniformityCheck.nonUniform + '/' + m.uniformityCheck.total + ' deviate from ' + m.uniformityCheck.refBone
+                                        : 'UNIFORM (all ' + m.uniformityCheck.total + ' match ' + m.uniformityCheck.refBone + ')'}
+                                      {m.uniformityCheck.worstDeviation > 0 && (
+                                        ' worst: ' + m.uniformityCheck.worstBone + ' dev=' + m.uniformityCheck.worstDeviation.toFixed(4)
+                                      )}
+                                    </span>
+                                  </>)}
+                                  {m.weightFormat && (<>
+                                    <span style={{ color: '#94a3b8' }}>Weight storage:</span>
+                                    <span style={{ color: '#e2e8f0' }}>
+                                      {m.weightFormat.type}
+                                      {m.weightFormat.normalized
+                                        ? ' (normalized — GPU divides by ' + (m.weightFormat.bytesPerElement === 1 ? '255' : m.weightFormat.bytesPerElement === 2 ? '65535' : '?') + ')'
+                                        : ' (float, raw values)'}
+                                    </span>
+                                  </>)}
+                                </div>
+
+                                {/* Key bones table */}
+                                {m.keyBones && m.keyBones.length > 0 && (
+                                  <div style={{ marginTop: 4 }}>
+                                    <div style={{ fontSize: 7, fontWeight: 600, color: '#fbbf24', marginBottom: 2 }}>Key Bones:</div>
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'auto auto auto auto auto auto', gap: '1px 4px', fontSize: 7, fontFamily: 'monospace' }}>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>name</span>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>localPos</span>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>worldPos</span>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>ibmBindPos</span>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>B*IBM err</span>
+                                      <span style={{ color: '#64748b', fontWeight: 700 }}>shader err</span>
+                                      {m.keyBones.map(function(kb, kbi) {
+                                        var kbErr = parseFloat(kb.boneTimesIBM_err);
+                                        var shaderErr = kb.fullShaderErr ? parseFloat(kb.fullShaderErr) : kbErr;
+                                        return (
+                                          <React.Fragment key={kbi}>
+                                            <span style={{ color: '#fbbf24' }}>{kb.name}[{kb.idx}]</span>
+                                            <span style={{ color: '#94a3b8' }}>{kb.localPos}</span>
+                                            <span style={{ color: '#94a3b8' }}>{kb.worldPos}</span>
+                                            <span style={{ color: '#94a3b8' }}>{kb.ibmBindPos}</span>
+                                            <span style={{ color: kbErr > 1 ? '#f87171' : kbErr > 0.1 ? '#fbbf24' : '#4ade80' }}>
+                                              {kb.boneTimesIBM_err}
+                                            </span>
+                                            <span style={{ color: shaderErr > 0.1 ? '#f87171' : '#4ade80', fontWeight: 700 }}>
+                                              {kb.fullShaderErr || '-'}
+                                            </span>
+                                          </React.Fragment>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Sample vertices */}
+                                {m.sampleVerts && m.sampleVerts.length > 0 && (
+                                  <div style={{ marginTop: 4 }}>
+                                    <div style={{ fontSize: 7, fontWeight: 600, color: '#94a3b8', marginBottom: 2 }}>
+                                      Sample Verts
+                                      {m.weightFormat && m.weightFormat.normalized && (
+                                        <span style={{ color: '#64748b', fontWeight: 400 }}> (weights normalized to [0-1])</span>
+                                      )}:
+                                    </div>
+                                    {m.sampleVerts.map(function(sv, svi) {
+                                      var wSum = parseFloat(sv.weightSum || '0');
+                                      var sumOk = wSum > 0.99 && wSum < 1.01;
+                                      return (
+                                        <div key={svi} style={{ fontSize: 7, fontFamily: 'monospace', color: '#64748b' }}>
+                                          v{sv.vi}: idx=[{sv.indices.join(',')}] wt=[{sv.weights.join(',')}]
+                                          {sv.weightSum && (
+                                            <span style={{ color: sumOk ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+                                              {' sum=' + sv.weightSum}
+                                            </span>
+                                          )}
+                                          {' bones=[' + sv.boneNames.join(',') + ']'}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Layer toggle list */}
+                {viewerLoadedLayers.length > 1 && (
+                  <div style={{ marginBottom: 6 }}>
+                    <div style={{ fontSize: 9, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 3 }}>Layers</div>
+                    {viewerLoadedLayers.map(function(layer) {
+                      var layerColor = layer.key === 'body' ? '#34d399' : /cloth|upper|lower|vest|knick|boot|scarf/i.test(layer.key) ? '#60a5fa'
+                        : /hair|head/i.test(layer.key) ? '#f472b6' : /accessor|goggle|hat/i.test(layer.key) ? '#fbbf24' : '#94a3b8';
+                      return (
+                        <div key={layer.key} style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '2px 0' }}>
+                          <button
+                            onClick={function() { viewerSend({ type: 'TOGGLE_LAYER', layerKey: layer.key }); }}
+                            title={layer.visible ? 'Hide layer' : 'Show layer'}
+                            style={{ width: 18, height: 18, borderRadius: 3, border: '1px solid #334155',
+                              background: layer.visible ? '#1e293b' : '#0f172a', color: layer.visible ? layerColor : '#334155',
+                              cursor: 'pointer', fontSize: 11, lineHeight: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                              padding: 0, flexShrink: 0 }}>
+                            {layer.visible ? '👁' : '—'}
+                          </button>
+                          <span style={{ fontSize: 9, color: layerColor, background: '#1e293b', borderRadius: 2,
+                            padding: '1px 4px', flexShrink: 0, textTransform: 'uppercase', fontWeight: 700 }}>
+                            {layer.key}
+                          </span>
+                          <span style={{ flex: 1, fontSize: 10, color: layer.visible ? '#cbd5e1' : '#475569',
+                            overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {layer.name}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* ── Quick-load proxy body (clean SKEL_Metahuman_Body, no AC_ issues) ── */}
+                <div style={{ fontSize: 9, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 3 }}>Quick Load</div>
+                <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+                  <button
+                    disabled={viewerGlbExporting || ueStatus !== 'connected'}
+                    onClick={function() { loadCharacterMeshPath('/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_m_med_nrw_rig', 'body', 'Male Proxy'); }}
+                    style={{ flex: 1, fontSize: 10, padding: '5px 6px', borderRadius: 4,
+                      border: '1px solid #334155', background: '#1e293b', color: '#60a5fa',
+                      cursor: 'pointer', fontWeight: 600,
+                      opacity: (ueStatus === 'connected' && !viewerGlbExporting) ? 1 : 0.4 }}>
+                    Male Body
+                  </button>
+                  <button
+                    disabled={viewerGlbExporting || ueStatus !== 'connected'}
+                    onClick={function() { loadCharacterMeshPath('/Game/RiggedObjects/Characters/Human/BodyTemplates/SK_f_med_nrw_rig', 'body', 'Female Proxy'); }}
+                    style={{ flex: 1, fontSize: 10, padding: '5px 6px', borderRadius: 4,
+                      border: '1px solid #334155', background: '#1e293b', color: '#f472b6',
+                      cursor: 'pointer', fontWeight: 600,
+                      opacity: (ueStatus === 'connected' && !viewerGlbExporting) ? 1 : 0.4 }}>
+                    Female Body
+                  </button>
+                </div>
+
+                {/* ── Paste any UE path or file path ── */}
+                <div style={{ fontSize: 10, color: '#64748b', marginBottom: 4 }}>Paste asset path (AC_, SK_, or file path):</div>
+                <div style={{ display: 'flex', gap: 4, marginBottom: 4 }}>
+                  <input
+                    value={viewerCharPathInput}
+                    onChange={function(e) { setViewerCharPathInput(e.target.value); setViewerCharOptions(null); }}
+                    onKeyDown={function(e) { if (e.key === 'Enter') handleResolveCharacterPath(); }}
+                    placeholder="D:\sun-dev\...\AC_PoppySweeting.uasset"
+                    style={{ flex: 1, fontSize: 10, padding: '4px 6px', background: '#0f172a', border: '1px solid #334155',
+                      borderRadius: 4, color: '#e2e8f0', minWidth: 0 }}
+                  />
+                  <button
+                    disabled={!viewerCharPathInput.trim() || viewerCharResolving || viewerGlbExporting || ueStatus !== 'connected'}
+                    onClick={handleResolveCharacterPath}
+                    title={ueStatus !== 'connected' ? 'UE must be connected' : 'Resolve & load character'}
+                    style={{ padding: '4px 8px', fontSize: 11, borderRadius: 4, border: '1px solid #6366f1',
+                      background: '#312e81', color: '#a5b4fc', cursor: 'pointer', flexShrink: 0,
+                      opacity: (ueStatus === 'connected' && !viewerCharResolving && !viewerGlbExporting && viewerCharPathInput.trim()) ? 1 : 0.4 }}>
+                    {viewerCharResolving ? '…' : '↗'}
+                  </button>
+                </div>
+
+                {/* Multi-layer mesh picker (e.g. body + clothing from AC asset) */}
+                {viewerCharOptions && viewerCharOptions.meshes && viewerCharOptions.meshes.length > 0 && (
+                  <div style={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 5, padding: '6px 8px', marginBottom: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', marginBottom: 5 }}>
+                      <span style={{ fontSize: 10, color: '#94a3b8', flex: 1 }}>
+                        {viewerCharOptions.meshes.length} mesh layer(s) found:
+                      </span>
+                      <button disabled={viewerGlbExporting}
+                        onClick={function() { loadAllCharacterLayers(viewerCharOptions.meshes,
+                          viewerCharPathInput.split('/').pop().split('.')[0].replace(/^AC_|^SMIC_/, '')); }}
+                        style={{ fontSize: 10, padding: '2px 8px', borderRadius: 3,
+                          border: '1px solid #6366f1', background: '#312e81', color: '#a5b4fc', cursor: 'pointer' }}>
+                        ↗ Load All
+                      </button>
+                    </div>
+                    {viewerCharOptions.meshes.map(function(m, i) {
+                      var layerColor = m.layer === 'body' ? '#34d399' : m.layer === 'clothing' ? '#60a5fa' : m.layer === 'hair' ? '#f472b6' : '#94a3b8';
+                      return (
+                        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 3 }}>
+                          <span style={{ fontSize: 9, color: layerColor, background: '#1e293b', borderRadius: 2,
+                            padding: '1px 4px', flexShrink: 0, textTransform: 'uppercase', fontWeight: 700 }}>
+                            {m.layer || 'body'}
+                          </span>
+                          <span style={{ flex: 1, fontSize: 10, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            title={m.path}>{m.name}</span>
+                          <button disabled={viewerGlbExporting}
+                            onClick={function() { loadCharacterMeshPath(m.path, m.layer || 'body', m.name); }}
+                            style={{ fontSize: 9, padding: '2px 6px', borderRadius: 3,
+                              border: '1px solid #475569', background: '#1e293b', color: '#94a3b8', cursor: 'pointer', flexShrink: 0 }}>
+                            ↗
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {viewerCharOptions.warning && (
+                      <div style={{ fontSize: 9, color: '#fbbf24', marginTop: 3 }}>{viewerCharOptions.warning}</div>
+                    )}
+                  </div>
+                )}
+                {viewerCharOptions && viewerCharOptions.meshes && viewerCharOptions.meshes.length === 0 && viewerCharOptions.warning && (
+                  <div style={{ fontSize: 10, color: '#f87171', marginBottom: 4, lineHeight: 1.4 }}>
+                    {viewerCharOptions.warning}
+                    {viewerCharOptions.debug && viewerCharOptions.debug.length > 0 && (
+                      <div style={{ marginTop: 3, color: '#fbbf24', fontSize: 9, fontFamily: 'monospace' }}>
+                        {viewerCharOptions.debug.map(function(s, i) { return <div key={i}>{s}</div>; })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ── Quick-load defaults ── */}
+                <div style={{ fontSize: 10, color: '#475569', marginTop: 6, marginBottom: 3 }}>Or use configured default:</div>
+                <button
+                  disabled={viewerGlbExporting || ueStatus !== 'connected' || !config.skeletonPathFemale}
+                  onClick={async function() {
+                    var path = config.skeletonPathFemale || CONFIG_DEFAULTS.skeletonPathFemale;
+                    var baseName = path.split('/').pop();
+                    // AC_ assets need the full resolver (body + clothing SMIC layers)
+                    if (/^AC_/i.test(baseName)) {
+                      setViewerCharPathInput(path);
+                      setViewerCharResolving(true);
+                      setViewerCharOptions(null);
+                      try {
+                        var res = await bridgeRef.current.resolveCharacterAsset(path);
+                        var meshes = (res && res.meshes) || [];
+                        if (meshes.length === 0) {
+                          showToast((res && res.warning) || 'No meshes found for: ' + path, 'warn');
+                          setViewerCharOptions(res || { meshes: [], warning: 'Nothing found' });
+                        } else if (meshes.length === 1) {
+                          await loadCharacterMeshPath(meshes[0].path, meshes[0].layer || 'body', meshes[0].name);
+                        } else {
+                          setViewerCharOptions(res);
+                          // Auto-load all layers without waiting for user click
+                          loadAllCharacterLayers(meshes, baseName.replace(/^AC_/, ''));
+                        }
+                      } catch(e) { showToast('Resolve failed: ' + e.message, 'warn'); }
+                      finally { setViewerCharResolving(false); }
+                    } else {
+                      await loadCharacterMeshPath(path, 'body');
+                    }
+                  }}
+                  style={{ marginTop: 2, width: '100%', padding: '5px 0', fontSize: 11, borderRadius: 5,
+                    border: '1px solid #4f46e5', background: '#1e1b4b', color: '#a5b4fc',
+                    cursor: ueStatus === 'connected' ? 'pointer' : 'not-allowed', opacity: ueStatus === 'connected' ? 1 : 0.5 }}>
+                  {viewerCharResolving ? '…' : '♀ Poppy Sweeting'}
+                </button>
+                <button
+                  disabled={viewerGlbExporting || ueStatus !== 'connected' || !config.skeletonPathMale}
+                  onClick={async function() {
+                    var path = config.skeletonPathMale || CONFIG_DEFAULTS.skeletonPathMale;
+                    var baseName = path.split('/').pop();
+                    if (/^AC_/i.test(baseName)) {
+                      setViewerCharPathInput(path);
+                      setViewerCharResolving(true);
+                      setViewerCharOptions(null);
+                      try {
+                        var res = await bridgeRef.current.resolveCharacterAsset(path);
+                        var meshes = (res && res.meshes) || [];
+                        if (meshes.length === 0) {
+                          showToast((res && res.warning) || 'No meshes found', 'warn');
+                        } else if (meshes.length === 1) {
+                          await loadCharacterMeshPath(meshes[0].path, meshes[0].layer || 'body', meshes[0].name);
+                        } else {
+                          loadAllCharacterLayers(meshes, baseName.replace(/^AC_/, ''));
+                        }
+                      } catch(e) { showToast('Resolve failed: ' + e.message, 'warn'); }
+                      finally { setViewerCharResolving(false); }
+                    } else {
+                      await loadCharacterMeshPath(path, 'body');
+                    }
+                  }}
+                  style={{ marginTop: 4, width: '100%', padding: '5px 0', fontSize: 11, borderRadius: 5,
+                    border: '1px solid #1d4ed8', background: '#1e3a5f', color: '#60a5fa',
+                    cursor: ueStatus === 'connected' ? 'pointer' : 'not-allowed', opacity: ueStatus === 'connected' ? 1 : 0.5 }}>
+                  ♂ Male Template
+                </button>
+                {viewerGlbProgress && (
+                  <div style={{ fontSize: 10, color: '#60a5fa', marginTop: 4, textAlign: 'center' }}>{viewerGlbProgress}</div>
+                )}
+              </div>
+
+              {/* Animations */}
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ display: 'flex', alignItems: 'center', marginBottom: 6 }}>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.08em', flex: 1 }}>
+                    Animations ({viewerAnims.length})
+                  </div>
+                  {viewerAnims.length > 0 && (
+                    <button onClick={function() {
+                      viewerAnims.forEach(function(a) { viewerSend({ type: 'REMOVE_ANIMATION', id: a.id }); });
+                      setViewerAnims([]);
+                      setViewerSlotCharPaths({});
+                    }} style={{ background: 'none', border: 'none', color: '#ef4444', cursor: 'pointer', fontSize: 10 }}>Clear all</button>
+                  )}
+                </div>
+                {viewerAnims.length === 0 && (
+                  <div style={{ fontSize: 11, color: '#475569', lineHeight: 1.5, padding: '4px 0' }}>
+                    No animations yet.
+                    <br />
+                    {ueStatus === 'connected'
+                      ? 'In Catalog, expand an ARK and click the green \u2192 3D button on any animation.'
+                      : 'Connect UE first, then use \u2192 3D in the Catalog.'}
+                  </div>
+                )}
+                {viewerAnims.length === 0 && sequence.some(function(c) { return c.uePath; }) && ueStatus === 'connected' && (
+                  <button
+                    disabled={viewerGlbExporting}
+                    onClick={handleSendSequenceToViewer}
+                    style={{ marginTop: 6, width: '100%', padding: '5px 0', fontSize: 11, borderRadius: 5,
+                      border: '1px solid #4f46e5', background: '#1e1b4b', color: '#a5b4fc',
+                      cursor: 'pointer', opacity: viewerGlbExporting ? 0.5 : 1 }}>
+                    {viewerGlbExporting ? '⏳ Sending…' : '⬆ Send Sequence (' + sequence.filter(function(c) { return c.uePath; }).length + ') to Viewer'}
+                  </button>
+                )}
+                {viewerAnims.map(function(a, i) {
+                  return (
+                    <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '4px 6px', background: '#1a2235', borderRadius: 4, marginBottom: 3, border: '1px solid #1e293b' }}>
+                      <span style={{ fontSize: 9, color: '#475569', minWidth: 14, textAlign: 'right' }}>{i + 1}</span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 10, color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</div>
+                        {a.slot && <div style={{ fontSize: 9, color: '#64748b' }}>{a.slot}</div>}
+                        {a.duration > 0 && <div style={{ fontSize: 9, color: '#475569' }}>{a.duration.toFixed(2)}s</div>}
+                      </div>
+                      <button onClick={function() {
+                        viewerSend({ type: 'REMOVE_ANIMATION', id: a.id });
+                        setViewerAnims(function(prev) { return prev.filter(function(x) { return x.id !== a.id; }); });
+                      }} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12, padding: '0 2px', flexShrink: 0 }}>×</button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Scene Characters — show when multi-slot characters are loaded */}
+              {(function() {
+                var slotNums = [];
+                var seen = {};
+                viewerAnims.forEach(function(a) {
+                  if (a.characterSlot != null && !seen[a.characterSlot]) {
+                    seen[a.characterSlot] = true;
+                    slotNums.push(a.characterSlot);
+                  }
+                });
+                if (slotNums.length < 2) return null;
+                return (
+                  <div style={{ marginBottom: 14 }}>
+                    <div style={{ fontSize: 10, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 6 }}>
+                      Scene Characters ({slotNums.length})
+                    </div>
+                    <div style={{ fontSize: 9, color: '#64748b', marginBottom: 6 }}>Click a character in the viewer or use buttons below to move/rotate them.</div>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 4 }}>
+                      {slotNums.map(function(sn) {
+                        var isActive = viewerSelectedSlot === sn;
+                        return (
+                          <button key={sn}
+                            onClick={function() {
+                              if (isActive) {
+                                viewerSend({ type: 'DESELECT_ALL' });
+                              } else {
+                                viewerSend({ type: 'SELECT_SLOT', slotId: sn });
+                              }
+                            }}
+                            style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '4px 10px',
+                              borderRadius: 5, fontSize: 10, fontWeight: 600, cursor: 'pointer',
+                              transition: 'all 150ms ease',
+                              background: isActive ? '#1c3026' : '#1e293b',
+                              border: '1px solid ' + (isActive ? '#22c55e' : '#334155'),
+                              color: isActive ? '#4ade80' : '#94a3b8' }}>
+                            <span style={{ fontSize: 11 }}>{isActive ? '\u2714' : '\u2022'}</span>
+                            <span>Actor {sn + 1}</span>
+                          </button>
+                        );
+                      })}
+                      {viewerSelectedSlot != null && (
+                        <button
+                          onClick={function() { viewerSend({ type: 'DESELECT_ALL' }); }}
+                          style={{ padding: '4px 8px', borderRadius: 5, fontSize: 10, cursor: 'pointer',
+                            background: '#1e293b', border: '1px solid #334155', color: '#64748b' }}>
+                          Deselect
+                        </button>
+                      )}
+                    </div>
+                    {viewerSelectedSlot != null && (
+                      <div style={{ fontSize: 9, color: '#4ade80', padding: '2px 0' }}>
+                        Actor {viewerSelectedSlot + 1} selected — use Move/Rotate/Scale gizmo to reposition
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Props */}
+              <div style={{ marginBottom: 14 }}>
+                <div style={{ display: 'flex', alignItems: 'center', marginBottom: 6 }}>
+                  <div style={{ fontSize: 10, fontWeight: 700, color: '#475569', textTransform: 'uppercase', letterSpacing: '0.08em', flex: 1 }}>
+                    Props ({viewerProps3d.length})
+                  </div>
+                </div>
+                {viewerProps3d.map(function(p) {
+                  var isSelected = viewerSelectedProp === p.id;
+                  return (
+                    <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 5, padding: '4px 6px',
+                      background: isSelected ? '#1e3a5f' : '#1a2235', borderRadius: 4, marginBottom: 3,
+                      border: isSelected ? '1px solid #3b82f6' : '1px solid #1e293b', cursor: 'pointer' }}
+                      onClick={function() {
+                        var newSel = isSelected ? null : p.id;
+                        setViewerSelectedProp(newSel);
+                        viewerSend({ type: 'SELECT_PROP', id: newSel });
+                      }}>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontSize: 10, color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</div>
+                      </div>
+                      <button onClick={function(e) {
+                        e.stopPropagation();
+                        viewerSend({ type: 'REMOVE_PROP', id: p.id });
+                        if (viewerSelectedProp === p.id) setViewerSelectedProp(null);
+                        setViewerProps3d(function(prev) { return prev.filter(function(x) { return x.id !== p.id; }); });
+                      }} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 12, padding: '0 2px', flexShrink: 0 }}>×</button>
+                    </div>
+                  );
+                })}
+                <button
+                  disabled={viewerGlbExporting || ueStatus !== 'connected'}
+                  onClick={function() {
+                    if (props.length === 0 && ueStatus === 'connected') handleFetchProps();
+                    setPendingClipId('__viewer_prop__');
+                    setShowPropPicker(true);
+                  }}
+                  style={{ marginTop: 4, width: '100%', padding: '5px 0', fontSize: 11, borderRadius: 5,
+                    border: '1px solid #334155', background: 'none', color: '#94a3b8',
+                    cursor: ueStatus === 'connected' ? 'pointer' : 'not-allowed', opacity: ueStatus === 'connected' ? 1 : 0.5 }}>
+                  + Add Prop
+                </button>
+              </div>
+            </div>
+
+            {/* Record canvas video (WebM) — replaces heavy interactive HTML export */}
+            <div style={{ padding: '8px 10px', borderTop: '1px solid #1e293b', flexShrink: 0 }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
+                <button
+                  disabled={viewerRecording || (!viewerCharacter && viewerAnims.length === 0)}
+                  onClick={function() {
+                    if (!viewerCharacter && viewerAnims.length === 0) {
+                      showToast('Load a character and animations first.', 'warn');
+                      return;
+                    }
+                    setViewerRecording(true);
+                    setViewerPlaying(true);
+                    showToast('Recording… plays sequence once, then saves WebM.', 'info');
+                    viewerSend({ type: 'START_RECORDING' });
+                  }}
+                  style={{
+                    flex: 1, padding: '7px 0', fontSize: 12, fontWeight: 700,
+                    borderRadius: 6, border: 'none',
+                    background: viewerRecording ? '#374151' : '#b91c1c',
+                    color: '#fff', cursor: 'pointer',
+                    opacity: (!viewerCharacter && viewerAnims.length === 0) ? 0.5 : 1,
+                  }}>
+                  {viewerRecording ? '⏺ Recording…' : '⏺ Record video'}
+                </button>
+                {viewerRecording && (
+                  <button
+                    type="button"
+                    onClick={function() {
+                      viewerSend({ type: 'STOP_RECORDING' });
+                    }}
+                    style={{
+                      padding: '7px 10px', fontSize: 11, fontWeight: 600,
+                      borderRadius: 6, border: '1px solid #475569',
+                      background: '#1e293b', color: '#e2e8f0', cursor: 'pointer', flexShrink: 0,
+                    }}>
+                    Stop
+                  </button>
+                )}
+              </div>
+              {viewerRecording && (
+                <div style={{ fontSize: 10, color: '#f87171', marginBottom: 4, textAlign: 'center', fontWeight: 600 }}>
+                  ● REC — capturing canvas
+                </div>
+              )}
+              <div style={{ fontSize: 10, color: '#475569', textAlign: 'center', lineHeight: 1.4 }}>
+                Saves as .webm (VP8/VP9) — what you see in the viewer, one play-through
+              </div>
+            </div>
+          </div>
+
+          {/* ── Right: Three.js canvas + bottom controls ── */}
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+            {/* Canvas area */}
+            <div style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
+              <ThreeViewer
+                iframeRef={viewerMsgRef}
+                onReady={function() { setViewerReady(true); }}
+                onTimeUpdate={function(t) { setViewerTime(t); }}
+                onDurationChange={function(d) { setViewerDuration(d); }}
+                onPlaybackEnded={function() { setViewerPlaying(false); }}
+                onRecordingComplete={function(blob, mimeType) {
+                  setViewerRecording(false);
+                  setViewerPlaying(false);
+                  var url = URL.createObjectURL(blob);
+                  var a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'animation-viewer-export.webm';
+                  a.click();
+                  setTimeout(function() { URL.revokeObjectURL(url); }, 5000);
+                  showToast('Video saved (WebM)', 'ok');
+                }}
+                onRecordingError={function(msg) {
+                  setViewerRecording(false);
+                  setViewerPlaying(false);
+                  showToast(msg || 'Recording failed', 'warn');
+                }}
+              />
+              {!viewerReady && (
+                <div style={{ position: 'absolute', top: 8, right: 8, fontSize: 10, color: '#475569', background: '#0d1117', padding: '3px 8px', borderRadius: 4 }}>
+                  Loading Three.js…
+                </div>
+              )}
+            </div>
+
+            {/* Bottom controls bar */}
+            <div style={{ background: '#111827', borderTop: '1px solid #1e293b', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
+              {/* Playback */}
+              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                <button onClick={function() {
+                  if (!viewerPlaying) { viewerSend({ type: 'PLAY' }); setViewerPlaying(true); }
+                  else { viewerSend({ type: 'PAUSE' }); setViewerPlaying(false); }
+                }} style={{ padding: '4px 10px', fontSize: 14, borderRadius: 5, border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', cursor: 'pointer', minWidth: 32, textAlign: 'center' }}>
+                  {viewerPlaying ? '⏸' : '▶'}
+                </button>
+                <button onClick={function() {
+                  viewerSend({ type: 'STOP' });
+                  setViewerPlaying(false);
+                  setViewerTime(0);
+                }} style={{ padding: '4px 8px', fontSize: 14, borderRadius: 5, border: '1px solid #334155', background: '#1e293b', color: '#e2e8f0', cursor: 'pointer' }}>■</button>
+              </div>
+
+              {/* Time scrub */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 0 }}>
+                <span style={{ fontSize: 11, color: '#94a3b8', minWidth: 36, textAlign: 'right', fontFamily: 'monospace' }}>{viewerTime.toFixed(2)}</span>
+                <input type="range" min={0} max={viewerDuration || 1} step={0.01} value={viewerTime}
+                  onChange={function(e) {
+                    var t = parseFloat(e.target.value);
+                    setViewerTime(t);
+                    viewerSend({ type: 'SEEK', time: t });
+                  }}
+                  style={{ flex: 1, accentColor: '#3b82f6' }} />
+                <span style={{ fontSize: 11, color: '#475569', minWidth: 36, fontFamily: 'monospace' }}>{viewerDuration.toFixed(2)}</span>
+              </div>
+
+              {/* Divider */}
+              <div style={{ width: 1, height: 24, background: '#1e293b', flexShrink: 0 }} />
+
+              {/* Gizmo mode */}
+              <div style={{ display: 'flex', gap: 3 }}>
+                {['translate', 'rotate', 'scale'].map(function(mode) {
+                  var labels = { translate: 'Move', rotate: 'Rotate', scale: 'Scale' };
+                  var active = viewerTransformMode === mode;
+                  return (
+                    <button key={mode} onClick={function() {
+                      setViewerTransformMode(mode);
+                      viewerSend({ type: 'SET_TRANSFORM_MODE', mode: mode });
+                    }} style={{ padding: '3px 8px', fontSize: 10, borderRadius: 4,
+                      border: active ? '1px solid #3b82f6' : '1px solid #334155',
+                      background: active ? '#1e3a5f' : '#1e293b',
+                      color: active ? '#60a5fa' : '#64748b', cursor: 'pointer' }}>
+                      {labels[mode]}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Divider */}
+              <div style={{ width: 1, height: 24, background: '#1e293b', flexShrink: 0 }} />
+
+              {/* Camera presets */}
+              <div style={{ display: 'flex', gap: 3 }}>
+                {['front', 'side', 'top', 'iso'].map(function(preset) {
+                  return (
+                    <button key={preset} onClick={function() { viewerSend({ type: 'SET_CAMERA', preset: preset }); }}
+                      style={{ padding: '3px 8px', fontSize: 10, borderRadius: 4,
+                        border: '1px solid #334155', background: '#1e293b', color: '#64748b', cursor: 'pointer',
+                        textTransform: 'capitalize' }}>
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Connection status hint */}
+              {ueStatus !== 'connected' && (
+                <span style={{ fontSize: 10, color: '#ef444466', marginLeft: 'auto' }}>Connect UE to load GLBs</span>
+              )}
+            </div>
+          </div>
+        </div>
 
       {/* Export tab */}
       {tab === 'export' && (
@@ -2054,6 +5370,55 @@ export default function AnimationViewerView() {
             {exportQueue.map(function(job) {
               return <ExportJobRow key={job.id} job={job} onCancel={function(id) { exportMgrRef.current?.cancelJob(id); }} />;
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Prop picker modal — fixed so it's never clipped by overflow:hidden ancestors */}
+      {showPropPicker && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.75)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
+          <div style={{ background: '#1e293b', borderRadius: 10, border: '1px solid #334155', width: 420, maxHeight: 500, display: 'flex', flexDirection: 'column', overflow: 'hidden', boxShadow: '0 20px 60px rgba(0,0,0,0.6)' }}>
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid #334155', display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontWeight: 700, color: '#e2e8f0', fontSize: 13 }}>
+                {pendingClipId === '__viewer_prop__' ? 'Add Prop to 3D Viewer' : 'Assign Prop'}
+              </span>
+              <div style={{ flex: 1 }} />
+              <button onClick={function() { setShowPropPicker(false); setPendingClipId(null); }}
+                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 20, lineHeight: 1 }}>×</button>
+            </div>
+            <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
+              <input value={propSearch} onChange={function(e) { setPropSearch(e.target.value); }}
+                placeholder="Search props…" autoFocus
+                style={{ width: '100%', background: '#0f172a', border: '1px solid #334155', borderRadius: 5, color: '#e2e8f0', padding: '6px 10px', fontSize: 12 }} />
+            </div>
+            <div style={{ flex: 1, overflowY: 'auto' }}>
+              {ueStatus !== 'connected' ? (
+                <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
+                  Connect UE to browse props.<br />
+                  <button onClick={handleFetchProps} style={{ ...S.btn('ghost'), marginTop: 10 }}>⬡ Fetch Props from UE</button>
+                </div>
+              ) : props.length === 0 ? (
+                <div style={{ padding: 20, color: '#475569', fontSize: 13, textAlign: 'center' }}>
+                  <button onClick={handleFetchProps} style={S.btn('ghost')}>⬡ Fetch Props from UE</button>
+                </div>
+              ) : (
+                (propSearch ? props.filter(function(p) { return p.name.toLowerCase().includes(propSearch.toLowerCase()); }) : props)
+                  .map(function(p) {
+                    return (
+                      <div key={p.path} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', borderBottom: '1px solid #0f172a', cursor: 'pointer' }}
+                        onMouseEnter={function(e) { e.currentTarget.style.background = '#263148'; }}
+                        onMouseLeave={function(e) { e.currentTarget.style.background = 'none'; }}>
+                        <span style={{ flex: 1, fontSize: 12, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
+                        <span style={{ fontSize: 10, color: p.isBlueprint ? '#a78bfa' : '#64748b', background: '#0f172a', borderRadius: 3, padding: '1px 5px', flexShrink: 0 }}>
+                          {p.isBlueprint ? 'BP' : p.type === 'SkeletalMesh' ? 'SK' : 'SM'}
+                        </span>
+                        <button onClick={function() { handleAssignProp(pendingClipId, p.path, p.name, p); }}
+                          style={{ ...S.btn('primary'), fontSize: 11, padding: '3px 10px' }}>Assign</button>
+                      </div>
+                    );
+                  })
+              )}
+            </div>
           </div>
         </div>
       )}

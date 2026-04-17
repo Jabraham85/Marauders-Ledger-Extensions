@@ -34,14 +34,20 @@ function loadJiraCreds() {
 }
 
 function normalizeInvokeError(err) {
-  if (err == null) return 'Unknown error';
+  if (typeof window.formatTauriInvokeError === 'function') {
+    const s = window.formatTauriInvokeError(err);
+    if (s) return s;
+  }
+  if (err == null) return '';
   if (typeof err === 'string') return err;
   if (typeof err === 'object' && err.message != null && String(err.message)) return String(err.message);
   try {
-    return JSON.stringify(err);
+    const j = JSON.stringify(err);
+    if (j && j !== '{}') return j;
   } catch {
-    return String(err);
+    /* ignore */
   }
+  return String(err);
 }
 
 function jiraTestHint(strategy, status, raw, errMsg) {
@@ -60,14 +66,16 @@ function jiraTestHint(strategy, status, raw, errMsg) {
     if (e && e !== '[object Object]') parts.push(e.length > 360 ? `${e.slice(0, 360)}…` : e);
   } else if (!status || status === 0) {
     if (e && e !== '[object Object]') {
-      parts.push(e.length > 360 ? `Backend: ${e.slice(0, 360)}…` : `Backend: ${e}`);
+      parts.push(e.length > 480 ? `Rust/IPC: ${e.slice(0, 480)}…` : `Rust/IPC: ${e}`);
     }
     if (/http error:|connection|tls|timeout|dns|refused|proxy|network|unreachable|could not connect/i.test(b)) {
       parts.push(
-        'Often VPN/proxy/firewall/DNS or corporate TLS inspection — also check Jira bridge log (bridge:httpRequest:invokeError).',
+        'No HTTP response yet — often VPN/proxy/firewall/DNS or corporate TLS. Confirm the Rust line above; full detail: Jira bridge log (bridge:tauriInvoke:error or bridge:httpRequest:invokeError).',
       );
     } else if (!e || e === '[object Object]') {
-      parts.push('No HTTP status — open Jira bridge log and read bridge:httpRequest:invokeError.');
+      parts.push(
+        'No HTTP response — invoke failed before status. Open Jira bridge log: search for bridge:tauriInvoke:error or bridge:httpRequest:invokeError (Rust error text).',
+      );
     }
   } else if (status && status >= 400) {
     parts.push(`HTTP ${status} — see response preview in log or below.`);
@@ -80,11 +88,22 @@ function saveJiraCreds(creds) {
   catch { /* quota */ }
 }
 
-/** Same paths Avalanche uses for bundled vs dev (see avalanche/storage.py templates.json). */
-const AVALANCHE_TEMPLATES_CANDIDATES = [
-  'C:\\Users\\Jose.Abraham\\Downloads\\avalanche\\dist\\templates.json',
-  'C:\\Users\\Jose.Abraham\\Downloads\\avalanche\\templates.json',
-];
+/** Resolve Avalanche `templates.json` under the current user’s Downloads (no hardcoded profile). */
+async function getAvalancheTemplateCandidates(invoke) {
+  const out = [];
+  if (!invoke) return out;
+  try {
+    const r = await invoke('run_powershell', { script: '$env:USERPROFILE' });
+    const up = r?.stdout?.trim();
+    if (up) {
+      out.push(`${up}\\Downloads\\avalanche\\dist\\templates.json`);
+      out.push(`${up}\\Downloads\\avalanche\\templates.json`);
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
 
 function hostnameFromAvalancheBase(base) {
   const s = String(base || '').trim();
@@ -98,7 +117,7 @@ function hostnameFromAvalancheBase(base) {
 async function importJiraFromAvalancheTemplates() {
   const invoke = window.electronAPI?.tauriInvoke;
   if (!invoke) return { ok: false, error: 'Tauri bridge not available' };
-  for (const p of AVALANCHE_TEMPLATES_CANDIDATES) {
+  for (const p of await getAvalancheTemplateCandidates(invoke)) {
     try {
       const ok = await invoke('marketplace_path_exists', { path: p });
       if (!ok) continue;
@@ -263,10 +282,13 @@ async function testJiraConnection(creds) {
       }
     }
   } catch (e) {
-    const em = normalizeInvokeError(e);
-    warn('invoke threw', em);
-    window.jiraBridgeLog?.('ext:settings:testJiraConnection:invokeRejected', { error: em });
-    return fail('invoke', 0, '', em, null);
+    const em = normalizeInvokeError(e) || 'Unknown invoke error (see DevTools / bridge log)';
+    warn('tauriInvoke threw', em);
+    window.jiraBridgeLog?.('ext:settings:testJiraConnection:invokeRejected', {
+      error: em,
+      rawType: e != null ? typeof e : 'null',
+    });
+    return fail('invoke', 0, em, em, null);
   }
 
   window.jiraBridgeLog?.('ext:settings:testJiraConnection:failed', { note: 'all strategies exhausted' });
@@ -383,7 +405,7 @@ export default function CueTrackerSettings() {
   return (
     <div style={{ maxWidth: 560, padding: 16 }}>
       <h3 style={{ fontFamily: 'Cinzel, serif', fontSize: 16, fontWeight: 600, color: 'var(--hp-accent, #D3A625)', marginBottom: 16 }}>
-        GrudgeDB Settings
+        Cue Tracker Settings
       </h3>
 
       {saved && (
@@ -440,6 +462,21 @@ export default function CueTrackerSettings() {
         <div style={descStyle}>
           Root folder containing your Wwise project audio files. Individual projects can override this.
         </div>
+
+        <label style={{ ...labelStyle, marginTop: 12 }}>WAAPI Port</label>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <input
+            type="number"
+            value={settings.wwisePort || 8090}
+            onChange={e => update('wwisePort', parseInt(e.target.value, 10) || 8090)}
+            min={1} max={65535}
+            style={{ ...fieldStyle, width: 90, fontFamily: 'monospace', fontSize: 12 }}
+          />
+          <span style={{ fontSize: 10, color: 'var(--hp-muted, #8B6B5B)' }}>Default: 8090</span>
+        </div>
+        <div style={descStyle}>
+          HTTP port for the Wwise Authoring API (WAAPI). Change only if you configured a non-default port in Wwise User Preferences.
+        </div>
       </div>
 
       {/* ── Jira Integration ── */}
@@ -459,7 +496,7 @@ export default function CueTrackerSettings() {
             <div style={{ fontWeight: 700, marginBottom: 6, color: '#6BA4FF' }}>Jira API Token — Step-by-step</div>
             <ol style={{ margin: 0, paddingLeft: 18 }}>
               <li>Go to <a href="https://id.atlassian.com/manage-profile/security/api-tokens" target="_blank" rel="noopener noreferrer" style={{ color: '#6BA4FF' }}>Atlassian API Tokens</a> (log in with your work Atlassian account).</li>
-              <li>Click <strong>Create API token</strong>, give it a label like "GrudgeDB", and click <strong>Create</strong>.</li>
+              <li>Click <strong>Create API token</strong>, give it a label like "Cue Tracker", and click <strong>Create</strong>.</li>
               <li>Copy the token — you won't be able to see it again.</li>
               <li>Paste it below in the <strong>API Token</strong> field.</li>
             </ol>
@@ -534,7 +571,7 @@ export default function CueTrackerSettings() {
           <div style={{ fontSize: 11, fontWeight: 700, color: '#6BA4FF', marginBottom: 6 }}>Avalanche Jira Tool</div>
           <div style={{ ...descStyle, marginBottom: 8 }}>
             If you use the company <strong>Avalanche</strong> desktop app, your API login is saved in <code style={{ fontSize: 10, background: 'rgba(0,0,0,0.05)', padding: '1px 4px', borderRadius: 2 }}>templates.json</code>.
-            Import copies domain (wbg-avalanche), email, and token into GrudgeDB — same REST setup as Avalanche.
+            Import copies domain (wbg-avalanche), email, and token into Cue Tracker — same REST setup as Avalanche.
           </div>
           <button
             type="button"
@@ -602,7 +639,7 @@ export default function CueTrackerSettings() {
       <div style={sectionStyle}>
         <div style={sectionTitle}>Shared Database</div>
         <div style={descStyle}>
-          Point this to a JSON file on a shared network drive so your whole team stays in sync. While the app is open, GrudgeDB polls the file every 10 seconds and merges changes automatically. When you edit a cue, your changes are written back within ~2 seconds.
+          Point this to a JSON file on a shared network drive so your whole team stays in sync. While the app is open, Cue Tracker polls the file every 10 seconds and merges changes automatically. When you edit a cue, your changes are written back within ~2 seconds.
         </div>
         <div style={{ marginTop: 10 }}>
           <label style={labelStyle}>Shared DB File Path</label>
@@ -611,7 +648,7 @@ export default function CueTrackerSettings() {
               type="text"
               value={settings.sharedDbPath || ''}
               onChange={e => update('sharedDbPath', e.target.value)}
-              placeholder="S:\JoseAbraham\extensions\cue-tracker\cue-tracker-db.json"
+              placeholder="S:\Team\cue-tracker\cue-tracker-db.json"
               style={{ ...fieldStyle, flex: 1, fontFamily: 'monospace', fontSize: 11 }}
             />
             <button
@@ -645,7 +682,7 @@ export default function CueTrackerSettings() {
             </button>
           </div>
           <div style={{ ...descStyle, marginTop: 4 }}>
-            Full path to the shared JSON file. All users should point to the same file. Default: <code style={{ fontSize: 10, background: 'rgba(0,0,0,0.05)', padding: '1px 4px', borderRadius: 2 }}>S:\JoseAbraham\extensions\cue-tracker\cue-tracker-db.json</code>
+            Full path to the shared JSON file. All users should point to the same team path (network share or mapped drive). Leave blank until your studio agrees on a location.
           </div>
         </div>
         <div style={{ marginTop: 12, padding: '8px 12px', borderRadius: 4, background: 'rgba(107,164,255,0.06)', border: '1px solid rgba(107,164,255,0.15)', fontSize: 11, lineHeight: 1.5, color: 'var(--hp-text, #3B1010)' }}>
@@ -703,7 +740,7 @@ export default function CueTrackerSettings() {
           </span>
         </div>
         <div style={descStyle}>
-          Use <strong>Test Connection</strong> or run a Jira search in GrudgeDB, then read the latest lines below. Press <strong>F12</strong> to open DevTools if you also want the console.
+          Use <strong>Test Connection</strong> or run a Jira search in Cue Tracker, then read the latest lines below. Press <strong>F12</strong> to open DevTools if you also want the console.
         </div>
         <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
           <button

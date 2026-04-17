@@ -1,7 +1,7 @@
 {
   "id": "avalanche-jira",
   "name": "Jira Ticket Tool",
-  "version": "3.4.0",
+  "version": "3.7.6",
   "description": "Jira template and ticket workflow from Avalanche: fetch, list, Kanban, edit, and sync with the same field mapping as the desktop app.",
   "author": "Your Name",
   "category": "integrations",

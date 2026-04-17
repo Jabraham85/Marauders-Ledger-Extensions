@@ -32,9 +32,17 @@ export async function aiGenerate(prompt) {
   return { ok: false, error: 'No AI provider — configure Extensions -> AI (Luna GPT).' };
 }
 
-export async function aiChat(messages) {
+export async function aiChat(messages, extra) {
   const api = getApi();
-  if (api?.aiChat) return mapAiFailure(await api.aiChat({ messages }));
+  if (api?.aiChat) {
+    const params = { messages };
+    if (extra && Array.isArray(extra.tools)) {
+      params.tools = extra.tools;
+      params.tool_choice = extra.tool_choice;
+    }
+    if (extra && extra.max_tokens != null) params.max_tokens = extra.max_tokens;
+    return mapAiFailure(await api.aiChat(params));
+  }
   return { ok: false, error: 'No AI provider — configure Extensions -> AI (Luna GPT).' };
 }
 

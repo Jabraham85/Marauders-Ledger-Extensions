@@ -285,7 +285,7 @@ function SyncOptionsPanel({ storedSpaces, pages, totalAvailable, hasMore, curren
       <section>
         <h3 className="text-sm font-semibold text-hp-text dark:text-hp-text-dark mb-1">Pages per Batch</h3>
         <p className="text-xs text-hp-muted dark:text-hp-muted-dark mb-3">
-          How many pages to fetch each time you click "Sync Now" or "Pull Next Batch". Larger batches take longer but cover more pages in fewer runs.
+          How many pages to fetch each time you click "Pull Next Batch". The Confluence API caps at 250 when fetching page bodies.
         </p>
         <div className="flex items-center gap-3">
           <select
@@ -389,11 +389,11 @@ function SyncOptionsPanel({ storedSpaces, pages, totalAvailable, hasMore, curren
                 <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
                 Syncing...
               </span>
-            ) : 'Save & Sync Fresh'}
+            ) : 'Save & Pull First Batch'}
           </button>
         </div>
         <p className="text-[11px] text-hp-muted dark:text-hp-muted-dark mt-2 text-center">
-          "Save & Sync Fresh" clears current pages and starts from page 1 with the new settings.
+          "Save & Pull First Batch" saves settings and fetches the first batch. Existing pages are preserved and updated if they appear in the new results.
         </p>
       </section>
     </div>
@@ -497,7 +497,8 @@ export default function ConfluenceView() {
         if (res.added === 0) {
           setPullMsg('No new pages found — you may already have everything.');
         } else {
-          setPullMsg(`Added ${res.added} new page${res.added !== 1 ? 's' : ''}.`);
+          const batchNote = res.effectiveBatchSize ? ` (batch: ${res.effectiveBatchSize})` : '';
+          setPullMsg(`Added ${res.added} new page${res.added !== 1 ? 's' : ''}${batchNote}.`);
         }
         setTimeout(() => setPullMsg(''), 4000);
       }

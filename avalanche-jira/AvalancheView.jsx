@@ -2064,55 +2064,102 @@ function loadBlob() {
   }
 }
 
-function saveBlob(templates, meta) {
-  // Build a storage-optimised copy of meta — strip large redundant data before serialising.
-  const metaToSave = { ...meta };
+function _isQuotaError(e) {
+  return e && (e.name === "QuotaExceededError" || String(e).includes("quota") || String(e).includes("exceeded"));
+}
 
-  // jira_option_catalog.options is a full duplicate of meta.options; strip it.
-  if (metaToSave.jira_option_catalog && metaToSave.jira_option_catalog.options) {
-    const { options: _drop, ...catalogMeta } = metaToSave.jira_option_catalog;
-    metaToSave.jira_option_catalog = catalogMeta;
+function _trySave(key, payload) {
+  localStorage.setItem(key, payload);
+  return true;
+}
+
+function _slimCatalogs(m) {
+  if (m.jira_option_catalog && m.jira_option_catalog.options) {
+    var _o = m.jira_option_catalog; var options = _o.options; var catalogMeta = {};
+    for (var k in _o) { if (k !== "options") catalogMeta[k] = _o[k]; }
+    m.jira_option_catalog = catalogMeta;
   }
-
-  // jira_field_catalog.editMetaOptions is merged into meta.options during sync; strip it.
-  // Also strip the `schema` blob from each fieldById entry — it's large and only needed at sync time.
-  if (metaToSave.jira_field_catalog) {
-    const { editMetaOptions: _emDrop, fieldById, ...catalogRest } = metaToSave.jira_field_catalog;
-    const slimFieldById = {};
-    for (const [id, fd] of Object.entries(fieldById || {})) {
-      slimFieldById[id] = { name: fd.name, key: fd.key, custom: fd.custom, hasAllowedValues: fd.hasAllowedValues };
+  if (m.jira_field_catalog) {
+    var cat = m.jira_field_catalog;
+    var slim = {};
+    for (var fid in (cat.fieldById || {})) {
+      var fd = cat.fieldById[fid];
+      slim[fid] = { name: fd.name, key: fd.key, custom: fd.custom, hasAllowedValues: fd.hasAllowedValues };
     }
-    metaToSave.jira_field_catalog = { ...catalogRest, fieldById: slimFieldById };
+    var rest = {};
+    for (var ck in cat) { if (ck !== "editMetaOptions" && ck !== "fieldById") rest[ck] = cat[ck]; }
+    rest.fieldById = slim;
+    m.jira_field_catalog = rest;
   }
+}
 
-  // Cap Labels to 500 entries — 1000+ labels can push the blob over the 5 MB localStorage limit.
-  if (metaToSave.options && Array.isArray(metaToSave.options.Labels) && metaToSave.options.Labels.length > 500) {
-    metaToSave.options = { ...metaToSave.options, Labels: metaToSave.options.Labels.slice(0, 500) };
-  }
-
-  const payload = JSON.stringify({
-    templates,
-    meta: metaToSave,
-    savedAt: new Date().toISOString(),
+function _stripRenderedFromIssues(issues) {
+  if (!Array.isArray(issues)) return issues;
+  return issues.map(function (it) {
+    if (!it["Description Rendered"] && !it["Jira fields (extra)"]) return it;
+    var copy = {};
+    for (var k in it) {
+      if (k === "Description Rendered") continue;
+      if (k === "Jira fields (extra)") continue;
+      copy[k] = it[k];
+    }
+    return copy;
   });
+}
+
+function _stripAdfFromIssues(issues) {
+  if (!Array.isArray(issues)) return issues;
+  return issues.map(function (it) {
+    if (!it["Description ADF"]) return it;
+    var copy = {};
+    for (var k in it) { if (k !== "Description ADF") copy[k] = it[k]; }
+    return copy;
+  });
+}
+
+function saveBlob(templates, meta) {
+  var metaToSave = { ...meta };
+  _slimCatalogs(metaToSave);
+  var stamp = new Date().toISOString();
+  var mk = function (m) { return JSON.stringify({ templates: templates, meta: m, savedAt: stamp }); };
+
+  // Tier 1: full save (labels uncapped)
   try {
-    localStorage.setItem(STORAGE_KEY, payload);
-  } catch (e) {
-    // If still over quota after trimming, drop the field catalog (it re-syncs on next load) and retry.
-    if (e.name === "QuotaExceededError" || String(e).includes("quota")) {
-      const { jira_field_catalog: _fc, jira_option_catalog: _oc, ...metaMin } = metaToSave;
-      const fallback = JSON.stringify({ templates, meta: metaMin, savedAt: new Date().toISOString() });
-      localStorage.setItem(STORAGE_KEY, fallback);
-      debugWarn("storage", "saveBlob: quota exceeded — field/option catalog dropped, will re-sync on next load");
+    var p1 = mk(metaToSave);
+    if (_trySave(STORAGE_KEY, p1)) {
+      debugLog("storage", "saveBlob", { bytes: p1.length, tier: 1, issueRows: Array.isArray(meta.fetched_issues) ? meta.fetched_issues.length : 0 });
       return;
     }
-    throw e;
-  }
-  debugLog("storage", "saveBlob", {
-    bytes: payload.length,
-    templateCount: Object.keys(templates || {}).length,
-    issueRows: Array.isArray(meta?.fetched_issues) ? meta.fetched_issues.length : 0,
-  });
+  } catch (e1) { if (!_isQuotaError(e1)) { debugError("storage", "saveBlob tier-1 non-quota error", e1); } }
+
+  // Tier 2: strip rendered HTML and extra fields from tickets (regenerated on next fetch)
+  try {
+    debugWarn("storage", "saveBlob: tier-1 exceeded quota, stripping rendered descriptions");
+    metaToSave.fetched_issues = _stripRenderedFromIssues(metaToSave.fetched_issues);
+    if (_trySave(STORAGE_KEY, mk(metaToSave))) return;
+  } catch (e2) { if (!_isQuotaError(e2)) { debugError("storage", "saveBlob tier-2 error", e2); } }
+
+  // Tier 3: also drop catalogs
+  try {
+    debugWarn("storage", "saveBlob: tier-2 exceeded, dropping field/option catalogs");
+    delete metaToSave.jira_field_catalog;
+    delete metaToSave.jira_option_catalog;
+    if (_trySave(STORAGE_KEY, mk(metaToSave))) return;
+  } catch (e3) { if (!_isQuotaError(e3)) { debugError("storage", "saveBlob tier-3 error", e3); } }
+
+  // Tier 4: also strip ADF from descriptions (keep plain text Description)
+  try {
+    debugWarn("storage", "saveBlob: tier-3 exceeded, stripping ADF descriptions");
+    metaToSave.fetched_issues = _stripAdfFromIssues(metaToSave.fetched_issues);
+    if (_trySave(STORAGE_KEY, mk(metaToSave))) return;
+  } catch (e4) { if (!_isQuotaError(e4)) { debugError("storage", "saveBlob tier-4 error", e4); } }
+
+  // Tier 5: last resort — keep only the most recent 200 tickets
+  try {
+    debugWarn("storage", "saveBlob: tier-4 exceeded, capping to 200 most recent tickets");
+    metaToSave.fetched_issues = (metaToSave.fetched_issues || []).slice(0, 200);
+    if (_trySave(STORAGE_KEY, mk(metaToSave))) return;
+  } catch (e5) { debugError("storage", "saveBlob: all tiers failed, data NOT persisted", e5); }
 }
 
 function dedupListItems(items) {
@@ -2469,13 +2516,13 @@ function createJiraClient(api, { baseUrl, email, token }) {
     async listPriorities() {
       const out = [];
       let startAt = 0;
-      while (true) {
+      for (var _pg = 0; _pg < 20; _pg++) {
         const page = await req("GET", "/rest/api/3/priority/search", {
           query: { startAt, maxResults: 1000 },
         });
         const vals = pageVals(page);
         out.push(...vals);
-        if (!vals.length || page.isLast === true || !page.nextPage) break;
+        if (!vals.length || page.isLast === true) break;
         startAt += vals.length;
       }
       return out;
@@ -2486,13 +2533,13 @@ function createJiraClient(api, { baseUrl, email, token }) {
       try {
         const out = [];
         let startAt = 0;
-        while (true) {
+        for (var _pg = 0; _pg < 20; _pg++) {
           const page = await req("GET", "/rest/api/3/resolution/search", {
             query: { startAt, maxResults: 1000 },
           });
           const vals = pageVals(page);
           out.push(...vals);
-          if (!vals.length || page.isLast === true || !page.nextPage) break;
+          if (!vals.length || page.isLast === true) break;
           startAt += vals.length;
         }
         return out;
@@ -2514,13 +2561,13 @@ function createJiraClient(api, { baseUrl, email, token }) {
       if (!pk) return [];
       const out = [];
       let startAt = 0;
-      while (true) {
+      for (var _pg = 0; _pg < 20; _pg++) {
         const page = await req("GET", `/rest/api/3/project/${encodeURIComponent(pk)}/components`, {
           query: { startAt, maxResults: 1000 },
         });
         const vals = pageVals(page);
         out.push(...vals);
-        if (Array.isArray(page) || !vals.length || page.isLast === true || !page.nextPage) break;
+        if (Array.isArray(page) || !vals.length || page.isLast === true) break;
         startAt += vals.length;
       }
       return out;
@@ -2531,13 +2578,13 @@ function createJiraClient(api, { baseUrl, email, token }) {
       if (!pk) return [];
       const out = [];
       let startAt = 0;
-      while (true) {
+      for (var _pg = 0; _pg < 20; _pg++) {
         const page = await req("GET", `/rest/api/3/project/${encodeURIComponent(pk)}/versions`, {
           query: { startAt, maxResults: 1000 },
         });
         const vals = pageVals(page);
         out.push(...vals);
-        if (Array.isArray(page) || !vals.length || page.isLast === true || !page.nextPage) break;
+        if (Array.isArray(page) || !vals.length || page.isLast === true) break;
         startAt += vals.length;
       }
       return out;
@@ -2556,13 +2603,13 @@ function createJiraClient(api, { baseUrl, email, token }) {
     async listLabels() {
       const out = [];
       let startAt = 0;
-      while (true) {
+      for (var _pg = 0; _pg < 30; _pg++) {
         const page = await req("GET", "/rest/api/3/label", {
           query: { startAt, maxResults: 1000 },
         });
         const vals = pageVals(page);
         out.push(...vals);
-        if (!vals.length || page.isLast === true || !page.nextPage) break;
+        if (!vals.length || page.isLast === true) break;
         startAt += vals.length;
       }
       return out;
@@ -2892,51 +2939,130 @@ function MultiSelect({ value, onChange, options, placeholder }) {
   );
 }
 
-/* ---- FilterMultiSelect (for fetch dialog: shows selected + Choose button) ---- */
+/* ---- FilterMultiSelect (for fetch dialog: searchable type-ahead multi-select) ---- */
 
 function FilterMultiSelect({ label, value, onChange, options, matchMode, onMatchModeChange }) {
+  const [filter, setFilter] = useState("");
   const [open, setOpen] = useState(false);
-  const selected = useMemo(() => (value || []).filter(Boolean), [value]);
+  const selected = useMemo(function () { return (value || []).filter(Boolean); }, [value]);
   const ref = useRef(null);
-  useEffect(() => {
+  var inputRef = useRef(null);
+
+  useEffect(function () {
     if (!open) return;
-    function close(e) { if (ref.current && !ref.current.contains(e.target)) setOpen(false); }
+    function close(e) { if (ref.current && !ref.current.contains(e.target)) { setOpen(false); setFilter(""); } }
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    return function () { document.removeEventListener("mousedown", close); };
   }, [open]);
-  const toggle = (opt) => {
-    if (selected.includes(opt)) onChange(selected.filter((s) => s !== opt));
-    else onChange([...selected, opt]);
+
+  var filtered = useMemo(function () {
+    var opts = (options || []).filter(function (o) { return !selected.includes(o); });
+    if (!filter) return opts;
+    var lc = filter.toLowerCase();
+    return opts.filter(function (o) { return o.toLowerCase().includes(lc); });
+  }, [options, selected, filter]);
+
+  var toggle = function (opt) {
+    if (selected.includes(opt)) onChange(selected.filter(function (s) { return s !== opt; }));
+    else { onChange([...selected, opt]); setFilter(""); }
   };
+
+  var removePill = function (opt) {
+    onChange(selected.filter(function (s) { return s !== opt; }));
+  };
+
+  var handleKeyDown = function (e) {
+    if (e.key === "Backspace" && !filter && selected.length > 0) {
+      onChange(selected.slice(0, -1));
+    }
+    if (e.key === "Escape") { setOpen(false); setFilter(""); }
+    if (e.key === "Enter" && filtered.length > 0) {
+      e.preventDefault();
+      toggle(filtered[0]);
+    }
+  };
+
+  var pillStyle = {
+    display: "inline-flex", alignItems: "center", gap: 3, padding: "1px 6px 1px 8px",
+    fontSize: 10, borderRadius: 10, background: "rgba(211,166,37,0.18)", color: T.text,
+    border: "1px solid rgba(211,166,37,0.3)", whiteSpace: "nowrap", maxWidth: 160,
+    overflow: "hidden", textOverflow: "ellipsis",
+  };
+
+  var pillX = {
+    cursor: "pointer", fontSize: 12, lineHeight: 1, color: T.muted, fontWeight: 700,
+    padding: "0 1px", marginLeft: 2, flexShrink: 0,
+  };
+
   return (
-    <div style={{ marginBottom: 10 }}>
+    <div style={{ marginBottom: 10 }} ref={ref}>
       <span style={labelSt}>{label} (optional):</span>
-      <div style={{ display: "flex", gap: 6, marginTop: 4, alignItems: "center" }}>
-        <div style={{ ...inputStyle, flex: 1, fontSize: 11, color: selected.length ? T.text : T.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {selected.length ? selected.join(", ") : "None selected"}
-        </div>
-        <div ref={ref} style={{ position: "relative" }}>
-          <ActionButton label="Choose..." small onClick={() => setOpen(!open)} />
-          {open && (
-            <div style={{ position: "absolute", top: "100%", right: 0, zIndex: 30, width: 240, maxHeight: 200,
-              overflowY: "auto", border: "1px solid " + T.border, borderRadius: 6, background: T.card,
-              boxShadow: "0 4px 16px rgba(0,0,0,0.2)", padding: 6 }}>
-              {(options || []).map((opt) => (
-                <label key={opt} style={{ display: "flex", alignItems: "center", gap: 6, padding: "3px 6px", fontSize: 11, cursor: "pointer", color: T.text }}>
-                  <input type="checkbox" checked={selected.includes(opt)} onChange={() => toggle(opt)} style={{ accentColor: T.accent }} />
-                  {opt}
-                </label>
-              ))}
-              {(!options || options.length === 0) && <div style={{ fontSize: 11, color: T.muted, padding: 6 }}>No options available</div>}
-            </div>
-          )}
-        </div>
+      <div style={{
+        ...inputStyle, display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4,
+        padding: "4px 6px", minHeight: 32, cursor: "text", alignItems: "center",
+      }} onClick={function () { if (inputRef.current) inputRef.current.focus(); setOpen(true); }}>
+        {selected.map(function (s) {
+          return React.createElement("span", { key: s, style: pillStyle },
+            React.createElement("span", { style: { overflow: "hidden", textOverflow: "ellipsis" } }, s),
+            React.createElement("span", { style: pillX, onClick: function (e) { e.stopPropagation(); removePill(s); } }, "\u00D7")
+          );
+        })}
+        <input
+          ref={inputRef}
+          type="text"
+          value={filter}
+          onChange={function (e) { setFilter(e.target.value); if (!open) setOpen(true); }}
+          onFocus={function () { setOpen(true); }}
+          onKeyDown={handleKeyDown}
+          placeholder={selected.length === 0 ? "Type to search..." : ""}
+          style={{
+            border: "none", outline: "none", background: "transparent", color: T.text,
+            fontSize: 11, flex: 1, minWidth: 80, padding: "2px 0",
+          }}
+        />
       </div>
+      {open && filtered.length > 0 && (
+        <div style={{
+          position: "relative", zIndex: 30,
+        }}>
+          <div style={{
+            position: "absolute", top: 2, left: 0, right: 0, maxHeight: 180,
+            overflowY: "auto", border: "1px solid " + T.border, borderRadius: 6, background: T.card,
+            boxShadow: "0 4px 16px rgba(0,0,0,0.25)", padding: 4,
+          }}>
+            {filtered.slice(0, 50).map(function (opt) {
+              return React.createElement("div", {
+                key: opt,
+                style: { padding: "5px 8px", fontSize: 11, cursor: "pointer", color: T.text, borderRadius: 4 },
+                onMouseDown: function (e) { e.preventDefault(); toggle(opt); },
+                onMouseEnter: function (e) { e.currentTarget.style.background = "rgba(211,166,37,0.12)"; },
+                onMouseLeave: function (e) { e.currentTarget.style.background = "transparent"; },
+              }, opt);
+            })}
+            {filtered.length > 50 && React.createElement("div", {
+              style: { padding: "4px 8px", fontSize: 10, color: T.muted }
+            }, "Type to narrow " + filtered.length + " results...")}
+          </div>
+        </div>
+      )}
+      {open && filtered.length === 0 && filter && (
+        <div style={{ position: "relative", zIndex: 30 }}>
+          <div style={{
+            position: "absolute", top: 2, left: 0, right: 0,
+            border: "1px solid " + T.border, borderRadius: 6, background: T.card,
+            boxShadow: "0 4px 16px rgba(0,0,0,0.25)", padding: "8px 10px",
+            fontSize: 11, color: T.muted,
+          }}>No matches for "{filter}"</div>
+        </div>
+      )}
+      {(!options || options.length === 0) && !open && selected.length === 0 && (
+        <div style={{ fontSize: 10, color: T.muted, marginTop: 3 }}>Sync issues first to populate options</div>
+      )}
       {matchMode !== undefined && onMatchModeChange && selected.length > 0 && (
         <div style={{ display: "flex", gap: 12, marginTop: 4 }}>
           <span style={{ fontSize: 11, color: T.muted }}>Match:</span>
-          <label style={radioLabelSt}><input type="radio" checked={matchMode === "any"} onChange={() => onMatchModeChange("any")} style={{ accentColor: T.accent }} /> At least one (OR)</label>
-          <label style={radioLabelSt}><input type="radio" checked={matchMode === "all"} onChange={() => onMatchModeChange("all")} style={{ accentColor: T.accent }} /> All selected (AND)</label>
+          <label style={radioLabelSt}><input type="radio" checked={matchMode === "any"} onChange={function () { onMatchModeChange("any"); }} style={{ accentColor: T.accent }} /> At least one (OR)</label>
+          <label style={radioLabelSt}><input type="radio" checked={matchMode === "all"} onChange={function () { onMatchModeChange("all"); }} style={{ accentColor: T.accent }} /> All selected (AND)</label>
         </div>
       )}
     </div>
@@ -3171,56 +3297,433 @@ function BulkImportDialog({ templates, meta, onClose, onImport }) {
   const templateNames = useMemo(() => Object.keys(templates || {}), [templates]);
   const [tplName, setTplName] = useState(templateNames[0] || "");
   const [text, setText] = useState("");
-  const [delimiter, setDelimiter] = useState("newline");
-  const delimMap = { newline: "\n", comma: ",", semicolon: ";", tab: "\t", pipe: "|" };
-  const doImport = () => {
-    const tpl = templates[tplName] || {};
-    const delim = delimMap[delimiter] || "\n";
-    const lines = text.split(delim).map((l) => l.trim()).filter(Boolean);
-    if (lines.length === 0) return;
-    const tickets = [];
-    for (let i = 0; i < lines.length; i++) {
-      let summary = lines[i];
-      const overrides = {};
-      const hashRe = /#(\w+)\s+(.+)/g;
-      let m;
-      while ((m = hashRe.exec(summary)) !== null) {
-        const fName = m[1].replace(/_/g, " ");
-        overrides[fName] = m[2].trim();
-      }
-      summary = summary.replace(/#\w+\s+[^\n#]*/g, "").trim();
-      const key = "LOCAL-" + Date.now() + "-" + i;
-      const row = { ...tpl, "Issue key": key, "Issue id": key, Summary: summary || tpl.Summary || "New issue", ...overrides };
-      tickets.push(row);
+  const [acState, setAcState] = useState(null); // { query: string } | null
+  const [acHover, setAcHover] = useState(0);
+  const textareaRef = useRef(null);
+
+  // ── Field + Value autocomplete ────────────────────────────────────────────────
+  // Stage 1 (#Pri…)       → show matching field tokens
+  // Stage 2 (#Priority H…) → show matching values for that field from meta.options
+  const SKIP_FIELDS = new Set(["Summary", "Description", "Description ADF", "Description Rendered",
+    "Issue key", "Issue id", "Jira fields (extra)"]);
+  const fieldOptions = useMemo(() => {
+    const opts = (meta && meta.options) ? meta.options : {};
+    const map = new Map();
+    const standard = [
+      { token: "Issue_Type", label: "Issue Type" },
+      { token: "Priority", label: "Priority" },
+      { token: "Assignee", label: "Assignee" },
+      { token: "Reporter", label: "Reporter" },
+      { token: "Labels", label: "Labels" },
+      { token: "Components", label: "Components" },
+      { token: "Sprint", label: "Sprint" },
+      { token: "Fix_Version", label: "Fix Version" },
+      { token: "Story_Points", label: "Story Points" },
+      { token: "Epic_Link", label: "Epic Link" },
+      { token: "Environment", label: "Environment" },
+    ];
+    standard.forEach(f => map.set(f.token, { ...f, values: [] }));
+    for (const [key, vals] of Object.entries(opts)) {
+      if (SKIP_FIELDS.has(key) || !key) continue;
+      const token = key.trim().replace(/\s+/g, "_");
+      map.set(token, { token, label: key, values: Array.isArray(vals) ? vals.slice(0, 60) : [] });
     }
-    onImport(tickets);
+    return [...map.values()].sort((a, b) => a.token.localeCompare(b.token));
+  }, [meta]);
+
+  // acState: null | { stage:'field', query } | { stage:'value', fieldToken, field, query }
+  const acItems = useMemo(() => {
+    if (!acState) return [];
+    if (acState.stage === "field") {
+      const q = (acState.query || "").toLowerCase();
+      return fieldOptions
+        .filter(f => !q || f.token.toLowerCase().startsWith(q) || f.label.toLowerCase().startsWith(q))
+        .slice(0, 10)
+        .map(f => ({ kind: "field", token: f.token, label: f.label, hint: f.values.slice(0, 3).join(", ") }));
+    }
+    if (acState.stage === "value") {
+      const q = (acState.query || "").toLowerCase().trim();
+      const vals = (acState.field && acState.field.values) || [];
+      return vals
+        .filter(v => !q || String(v).toLowerCase().startsWith(q))
+        .slice(0, 12)
+        .map(v => ({ kind: "value", token: String(v), label: String(v), hint: "" }));
+    }
+    return [];
+  }, [acState, fieldOptions]);
+
+  const detectAcState = (val, cursor) => {
+    const before = val.slice(0, cursor);
+    // Stage 2: "#FieldToken <partial value>" — field name complete, now typing value
+    const valM = before.match(/#(\w+) ([^#\n]*)$/);
+    if (valM) {
+      const ft = valM[1];
+      const field = fieldOptions.find(f => f.token.toLowerCase() === ft.toLowerCase());
+      if (field && field.values.length > 0) {
+        return { stage: "value", fieldToken: ft, field, query: valM[2] };
+      }
+    }
+    // Stage 1: "#<partial field name>" — still typing field name
+    const fieldM = before.match(/#(\w*)$/);
+    if (fieldM) return { stage: "field", query: fieldM[1] };
+    return null;
+  };
+
+  const insertField = (token) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const cursor = ta.selectionStart;
+    const before = text.slice(0, cursor);
+    const hashIdx = before.lastIndexOf("#");
+    if (hashIdx === -1) return;
+    const newText = text.slice(0, hashIdx) + "#" + token + " " + text.slice(cursor);
+    setText(newText);
+    const newCursor = hashIdx + token.length + 2;
+    setAcState(detectAcState(newText, newCursor));
+    setAcHover(0);
+    requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(newCursor, newCursor); });
+  };
+
+  const insertValue = (value) => {
+    const ta = textareaRef.current;
+    if (!ta || !acState || acState.stage !== "value") return;
+    const cursor = ta.selectionStart;
+    const before = text.slice(0, cursor);
+    // Find the position right after "#FieldToken "
+    const marker = "#" + acState.fieldToken + " ";
+    const markerIdx = before.lastIndexOf(marker);
+    if (markerIdx === -1) return;
+    const valueStart = markerIdx + marker.length;
+    const newText = text.slice(0, valueStart) + value + text.slice(cursor);
+    setText(newText);
+    setAcState(null);
+    setAcHover(0);
+    const newCursor = valueStart + value.length;
+    requestAnimationFrame(() => { ta.focus(); ta.setSelectionRange(newCursor, newCursor); });
+  };
+
+  const handleTextChange = (e) => {
+    const val = e.target.value;
+    setText(val);
+    const cursor = e.target.selectionStart;
+    const next = detectAcState(val, cursor);
+    setAcState(next);
+    if (!next) setAcHover(0);
+  };
+
+  const handleKeyDown = (e) => {
+    if (!acState || !acItems.length) return;
+    if (e.key === "ArrowDown") { setAcHover(h => Math.min(h + 1, acItems.length - 1)); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { setAcHover(h => Math.max(h - 1, 0)); e.preventDefault(); }
+    else if (e.key === "Enter" || e.key === "Tab") {
+      const item = acItems[acHover];
+      if (item) { acState.stage === "value" ? insertValue(item.token) : insertField(item.token); }
+      e.preventDefault();
+    }
+    else if (e.key === "Escape") { setAcState(null); }
+  };
+
+  // ── Parsing ───────────────────────────────────────────────────────────────────
+  // Format:
+  //   [!N] First line is the ticket title   ← !N prefix = story points (ONLY on first line)
+  //   Second line starts the description    ← ALL subsequent non-override lines = Description
+  //   Description continues here            ← Description continues until blank line / EOF
+  //   #Field_Name value                     ← override: any line, inline or dedicated
+  //                                         ← multiple on one line: #A foo #B bar
+  //
+  // Blank lines ONLY separate tickets. !N mid-block is treated as description text.
+  // After parsing, tickets are sorted descending by story points.
+  const parsedTickets = useMemo(() => {
+    if (!text.trim()) return [];
+    const tpl = templates[tplName] || {};
+
+    // Extract all #Field_Name value overrides from a SINGLE line (bounded, no cross-line bleed)
+    const extractOvr = (line) => {
+      const out = {};
+      const re = /#(\w+)\s+((?:(?!#\w+\s).)+)/g;
+      let m;
+      while ((m = re.exec(line)) !== null) out[m[1].replace(/_/g, " ")] = m[2].trim();
+      return out;
+    };
+    // Remove all #Field_Name value tokens from a single line
+    const stripOvr = (line) => line.replace(/#\w+\s+(?:(?!#\w+\s).)+/g, "").trim();
+
+    // Split by one or more blank lines
+    const blocks = text.split(/\n(?:[ \t]*\n)+/).map(b => b.trim()).filter(Boolean);
+
+    const result = blocks.map((block, idx) => {
+      // Non-empty lines within the block
+      const lines = block.split("\n").map(l => l.trim()).filter(Boolean);
+      if (!lines.length) return null;
+
+      // Story points: ONLY from the very first line so "!5 reasons" mid-description stays safe
+      let storyPts = null;
+      const ptM = lines[0].match(/^!(\d+)\s*(.*)/);
+      let workLines = lines;
+      if (ptM) {
+        storyPts = parseInt(ptM[1], 10);
+        const titleRest = ptM[2].trim();
+        // If the !N prefix consumed the entire first line (e.g. just "!8"), use the next line as title
+        workLines = titleRest ? [titleRest, ...lines.slice(1)] : lines.slice(1);
+      }
+      if (!workLines.length) return null;
+
+      // Extract overrides per-line (prevents value from bleeding into next description line)
+      const overrides = {};
+      for (const ln of workLines) Object.assign(overrides, extractOvr(ln));
+
+      // Strip overrides from each line; remaining text = summary + description
+      const clean = workLines.map(stripOvr).filter(Boolean);
+      const summary = clean[0] || "";
+      const description = clean.slice(1).join("\n").trim();
+
+      const key = "LOCAL-" + Date.now() + "-" + idx;
+      // Convert plain-text description to ADF so the RichEditor displays it correctly.
+      // Without "Description ADF" the editor shows a blank box even when Description is set.
+      const descAdf = description ? textToAdf(description) : null;
+      return {
+        ...tpl,
+        "Issue key": key,
+        "Issue id": key,
+        Summary: summary || tpl.Summary || "New issue",
+        ...(description ? { Description: description, "Description ADF": descAdf } : {}),
+        ...(storyPts !== null ? { "Story Points": storyPts } : {}),
+        ...overrides,
+        _pts: storyPts !== null ? storyPts : -1,
+      };
+    }).filter(Boolean);
+
+    // Sort descending by story points; tickets with no !N go to the bottom
+    result.sort((a, b) => b._pts - a._pts);
+    result.forEach(t => delete t._pts);
+    return result;
+  }, [text, tplName, templates]);
+
+  const doImport = () => {
+    if (!parsedTickets.length) return;
+    onImport(parsedTickets);
     onClose();
   };
+
+  const placeholder = [
+    "!8 Fix login button on mobile",
+    "Users report tapping it does nothing on iOS 16.",
+    "Also broken on Android 14. Critical path!",
+    "#Issue_Type Bug #Priority High",
+    "",
+    "!5 Add dark mode toggle",
+    "Settings screen needs a dark/light theme switch.",
+    "#Issue_Type Story #Assignee Jane Smith",
+    "",
+    "!3 Update onboarding copy",
+    "#Issue_Type Task",
+  ].join("\n");
+
   return (
-    <div style={{ position: "fixed", inset: 0, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.5)", padding: 16 }}>
-      <div style={{ width: "100%", maxWidth: 560, maxHeight: "90vh", overflowY: "auto", borderRadius: 10, border: "1px solid " + T.border, background: T.card, padding: 24, boxShadow: "0 8px 32px rgba(0,0,0,0.25)" }}>
-        <h3 style={{ fontFamily: T.heading, fontSize: 18, fontWeight: 600, color: T.text, margin: "0 0 8px" }}>Bulk Import</h3>
-        <p style={{ fontSize: 12, color: T.muted, marginBottom: 12 }}>Paste one issue per line. Each line becomes the Summary. Use #Field_Name value for overrides.</p>
+    <div style={{ position: "fixed", inset: 0, zIndex: 50, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.5)", padding: 16 }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div style={{ width: "100%", maxWidth: 620, maxHeight: "90vh", overflowY: "auto", borderRadius: 10, border: "1px solid " + T.border, background: T.card, padding: 24, boxShadow: "0 8px 32px rgba(0,0,0,0.25)" }}>
+        <h3 style={{ fontFamily: T.heading, fontSize: 18, fontWeight: 600, color: T.text, margin: "0 0 4px" }}>Bulk Import</h3>
+        <div style={{ fontSize: 12, color: T.muted, marginBottom: 12, lineHeight: 1.7 }}>
+          <strong style={{ color: T.text }}>First line</strong> = ticket title &nbsp;·&nbsp;{" "}
+          <strong style={{ color: T.text }}>Additional lines</strong> = description (goes to blank line) &nbsp;·&nbsp;{" "}
+          <code style={{ background: T.hover, padding: "1px 5px", borderRadius: 3 }}>#Field value</code> = field override (type <code style={{ background: T.hover, padding: "1px 5px", borderRadius: 3 }}>#</code> for suggestions) &nbsp;·&nbsp;{" "}
+          <code style={{ background: T.hover, padding: "1px 5px", borderRadius: 3 }}>!N title</code> = story points, sorted highest-first
+        </div>
         <label style={{ display: "block", marginBottom: 10 }}>
           <span style={labelSt}>Template</span>
           <select style={{ ...selectStyle, marginTop: 4 }} value={tplName} onChange={(e) => setTplName(e.target.value)}>
             {templateNames.map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
-        <label style={{ display: "block", marginBottom: 10 }}>
-          <span style={labelSt}>Delimiter</span>
-          <select style={{ ...selectStyle, marginTop: 4 }} value={delimiter} onChange={(e) => setDelimiter(e.target.value)}>
-            {Object.keys(delimMap).map((d) => <option key={d} value={d}>{d}</option>)}
-          </select>
-        </label>
-        <label style={{ display: "block", marginBottom: 14 }}>
+        <div style={{ marginBottom: 14, position: "relative" }}>
           <span style={labelSt}>Issues (paste text)</span>
-          <textarea style={{ ...textareaStyle, marginTop: 4, minHeight: 140 }} value={text} onChange={(e) => setText(e.target.value)}
-            placeholder={"First issue summary\nSecond issue #Issue_Type Bug\nThird issue #Priority High"} />
-        </label>
+          <textarea
+            ref={textareaRef}
+            style={{ ...textareaStyle, marginTop: 4, minHeight: 180, display: "block", width: "100%", boxSizing: "border-box" }}
+            value={text}
+            onChange={handleTextChange}
+            onKeyDown={handleKeyDown}
+            onBlur={() => setTimeout(() => setAcState(null), 150)}
+            placeholder={placeholder}
+          />
+          {/* # Field / value autocomplete dropdown */}
+          {acState && acItems.length > 0 && (
+            <div style={{ position: "absolute", left: 0, right: 0, top: "100%", zIndex: 60, background: T.card, border: "1px solid " + T.border, borderRadius: 6, boxShadow: "0 4px 20px rgba(0,0,0,0.35)", maxHeight: 280, overflowY: "auto" }}>
+              {acState.stage === "value" && (
+                <div style={{ padding: "5px 12px 4px", fontSize: 10, color: T.muted, borderBottom: "1px solid " + T.border, letterSpacing: "0.05em", textTransform: "uppercase" }}>
+                  Values for <strong style={{ color: T.accent }}>#{acState.fieldToken}</strong>
+                </div>
+              )}
+              {acItems.map((item, fi) => (
+                <div
+                  key={item.token + fi}
+                  onMouseDown={(e) => { e.preventDefault(); acState.stage === "value" ? insertValue(item.token) : insertField(item.token); }}
+                  onMouseEnter={() => setAcHover(fi)}
+                  style={{ padding: "7px 12px", cursor: "pointer", background: fi === acHover ? T.accent + "22" : "transparent", borderBottom: fi < acItems.length - 1 ? "1px solid " + T.border + "66" : "none", display: "flex", alignItems: "center", gap: 10 }}>
+                  {acState.stage === "field" ? (
+                    <>
+                      <code style={{ fontSize: 12, color: T.accent, fontWeight: 700, minWidth: 0 }}>#{item.token}</code>
+                      <span style={{ fontSize: 11, color: T.muted, flex: 1 }}>{item.label}</span>
+                      {item.hint && <span style={{ fontSize: 10, color: T.muted, opacity: 0.7 }}>{item.hint}</span>}
+                    </>
+                  ) : (
+                    <span style={{ fontSize: 12, color: T.text, flex: 1 }}>{item.label}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        {/* Live preview */}
+        {parsedTickets.length > 0 && (
+          <div style={{ marginBottom: 14, background: T.hover, borderRadius: 6, padding: "8px 12px" }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: T.text, marginBottom: 6 }}>
+              {parsedTickets.length} ticket{parsedTickets.length !== 1 ? "s" : ""} detected
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {parsedTickets.slice(0, 8).map((t, i) => (
+                <div key={i} style={{ fontSize: 12, borderLeft: "2px solid " + T.border, paddingLeft: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {t["Story Points"] != null && (
+                      <span style={{ background: T.accent + "33", color: T.accent, borderRadius: 3, padding: "0 5px", fontSize: 10, fontWeight: 700 }}>!{t["Story Points"]}</span>
+                    )}
+                    <strong style={{ color: T.text }}>{t.Summary}</strong>
+                    {t["Issue Type"] && <span style={{ fontSize: 10, color: T.muted, background: T.hover, padding: "0 4px", borderRadius: 3 }}>{t["Issue Type"]}</span>}
+                    {t.Priority && <span style={{ fontSize: 10, color: T.muted }}>{t.Priority}</span>}
+                  </div>
+                  {t.Description && (
+                    <div style={{ color: T.muted, marginTop: 2, fontStyle: "italic", lineHeight: 1.4 }}>
+                      {t.Description.split("\n").map((ln, li) => (
+                        <div key={li}>{ln.slice(0, 90)}{ln.length > 90 ? "…" : ""}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+              {parsedTickets.length > 8 && (
+                <div style={{ fontSize: 11, color: T.muted }}>…and {parsedTickets.length - 8} more</div>
+              )}
+            </div>
+          </div>
+        )}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <ActionButton label="Cancel" onClick={onClose} />
-          <ActionButton label="Import" accent disabled={!text.trim()} onClick={doImport} />
+          <ActionButton
+            label={parsedTickets.length > 0 ? `Import ${parsedTickets.length} ticket${parsedTickets.length !== 1 ? "s" : ""}` : "Import"}
+            accent
+            disabled={!parsedTickets.length}
+            onClick={doImport}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---- Bundle Upload Report Modal ---- */
+
+function BundleReportModal({ report, onClose }) {
+  const { results, baseUrl } = report;
+  const created = results.filter(r => r.ok && r.action === "created");
+  const updated = results.filter(r => r.ok && r.action === "updated");
+  const failed  = results.filter(r => !r.ok);
+
+  const openLink = (key) => {
+    if (!baseUrl || String(key).startsWith("LOCAL-")) return;
+    const url = String(baseUrl).replace(/\/+$/, "") + "/browse/" + key;
+    const api = typeof window !== "undefined" ? (window.appAPI || window.electronAPI) : null;
+    if (api && typeof api.openExternal === "function") api.openExternal(url);
+    else window.open(url, "_blank", "noopener,noreferrer");
+  };
+
+  const copyAll = () => {
+    const lines = results.map(r => {
+      const link = (!String(r.jiraKey).startsWith("LOCAL-") && baseUrl)
+        ? String(baseUrl).replace(/\/+$/, "") + "/browse/" + r.jiraKey
+        : "";
+      return (r.ok ? "✓" : "✗") + " " + r.jiraKey + (r.summary ? " — " + r.summary : "") + (link ? "\n  " + link : "");
+    });
+    try { navigator.clipboard.writeText(lines.join("\n")); } catch {}
+  };
+
+  const Section = ({ title, items, color }) => {
+    if (!items.length) return null;
+    return (
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.07em", color, marginBottom: 6 }}>
+          {title} ({items.length})
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          {items.map((r, i) => {
+            const hasLink = !String(r.jiraKey).startsWith("LOCAL-") && baseUrl;
+            return (
+              <div key={i} style={{ display: "flex", alignItems: "flex-start", gap: 8, padding: "6px 10px", background: T.hover, borderRadius: 6, borderLeft: "3px solid " + color }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span
+                      style={{ fontSize: 13, fontWeight: 700, color: hasLink ? T.accent : T.text, cursor: hasLink ? "pointer" : "default", textDecoration: hasLink ? "underline" : "none", fontFamily: "monospace" }}
+                      onClick={() => hasLink && openLink(r.jiraKey)}
+                      title={hasLink ? "Open in Jira" : ""}
+                    >
+                      {r.jiraKey}
+                    </span>
+                    {r.action === "created" && r.localKey !== r.jiraKey && (
+                      <span style={{ fontSize: 10, color: T.muted }}>(was {r.localKey})</span>
+                    )}
+                  </div>
+                  {r.summary && <div style={{ fontSize: 12, color: T.text, marginTop: 2 }}>{r.summary}</div>}
+                  {r.note && <div style={{ fontSize: 11, color: T.muted, marginTop: 2 }}>{r.note}</div>}
+                  {r.msg && <div style={{ fontSize: 11, color: "#f87171", marginTop: 2 }}>{r.msg}</div>}
+                </div>
+                {hasLink && (
+                  <button
+                    onClick={() => openLink(r.jiraKey)}
+                    style={{ flexShrink: 0, fontSize: 11, padding: "3px 8px", borderRadius: 4, border: "1px solid " + T.border, background: "transparent", color: T.accent, cursor: "pointer", whiteSpace: "nowrap" }}>
+                    Open ↗
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div style={{ position: "fixed", inset: 0, zIndex: 60, display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,0,0,0.55)", padding: 16 }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div style={{ width: "100%", maxWidth: 580, maxHeight: "85vh", display: "flex", flexDirection: "column", borderRadius: 10, border: "1px solid " + T.border, background: T.card, boxShadow: "0 8px 40px rgba(0,0,0,0.4)" }}>
+
+        {/* Header */}
+        <div style={{ padding: "16px 20px 12px", borderBottom: "1px solid " + T.border, display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ flex: 1 }}>
+            <h3 style={{ fontFamily: T.heading, fontSize: 17, fontWeight: 700, color: T.text, margin: 0 }}>Bundle Upload Complete</h3>
+            <p style={{ fontSize: 12, color: T.muted, margin: "3px 0 0" }}>
+              {results.filter(r => r.ok).length} of {results.length} ticket{results.length !== 1 ? "s" : ""} submitted successfully
+            </p>
+          </div>
+          <button onClick={copyAll} title="Copy all links to clipboard"
+            style={{ fontSize: 11, padding: "5px 10px", borderRadius: 5, border: "1px solid " + T.border, background: "transparent", color: T.muted, cursor: "pointer" }}>
+            Copy All Links
+          </button>
+          <button onClick={onClose}
+            style={{ fontSize: 16, lineHeight: 1, padding: "4px 8px", borderRadius: 5, border: "none", background: "transparent", color: T.muted, cursor: "pointer" }}>
+            ✕
+          </button>
+        </div>
+
+        {/* Body */}
+        <div style={{ flex: 1, overflowY: "auto", padding: "16px 20px" }}>
+          <Section title="Created" items={created} color="#4ade80" />
+          <Section title="Updated" items={updated} color="#60a5fa" />
+          <Section title="Failed" items={failed} color="#f87171" />
+        </div>
+
+        {/* Footer */}
+        <div style={{ padding: "10px 20px", borderTop: "1px solid " + T.border, display: "flex", justifyContent: "flex-end" }}>
+          <ActionButton label="Done" accent onClick={onClose} />
         </div>
       </div>
     </div>
@@ -3414,6 +3917,8 @@ export default function AvalancheView() {
   const [selectedKeys, setSelectedKeys] = useState(new Set());
   const [maxResults, setMaxResults] = useState(50);
   const [activeFolder, setActiveFolder] = useState("All");
+  const [sortCol, setSortCol] = useState(null);
+  const [sortDir, setSortDir] = useState("asc");
   /** Open issue tabs (order = tab order); full-screen ticket view uses viewMode === "issue". */
   const [issueTabKeys, setIssueTabKeys] = useState([]);
   const [bundle, setBundle] = useState([]);
@@ -3459,6 +3964,29 @@ export default function AvalancheView() {
     setListItems(items);
     setBundle(Array.isArray(m.bundle) ? m.bundle : []);
   }, []);
+
+  useEffect(() => {
+    if (!api || typeof api.interopSubscribe !== "function") return;
+    var unsub = api.interopSubscribe("avalanche-jira/bundle/added", function (evt) {
+      debugLog("view", "bundle/added event received", evt && evt.payload);
+      var fresh = loadBlob();
+      var freshBundle = Array.isArray(fresh.meta.bundle) ? fresh.meta.bundle : [];
+      setBundle(freshBundle);
+      setMeta(function (prev) { return { ...prev, bundle: freshBundle }; });
+      var freshItems = dedupListItems(fresh.meta.fetched_issues || []);
+      setListItems(function (prev) {
+        var existingKeys = new Set(prev.map(function (it) { return it["Issue key"] || it["Issue id"]; }));
+        var newItems = freshItems.filter(function (it) {
+          return !existingKeys.has(it["Issue key"] || it["Issue id"]);
+        });
+        return newItems.length > 0 ? [...newItems, ...prev] : prev;
+      });
+      if (evt && evt.payload && evt.payload.key) {
+        setStatusMsg("Bundle: received " + evt.payload.key + " from " + (evt.source || "external") + ".");
+      }
+    });
+    return function () { if (typeof unsub === "function") unsub(); };
+  }, [api]);
 
   const persist = useCallback((nextT, nextM, nextList) => {
     setTemplates(nextT); setMeta(nextM); setListItems(nextList);
@@ -3547,14 +4075,13 @@ export default function AvalancheView() {
     let cancelled = false;
     const t = setTimeout(() => {
       const cat = metaRef.current.jira_field_catalog;
-      // Skip only if the catalog is current version, same project, and synced within the last 5 minutes
-      // (prevents redundant back-to-back syncs within a single session while still syncing on every load).
+      const CATALOG_TTL = 24 * 60 * 60 * 1000; // 24 hours
       const fresh =
         cat &&
         cat.version === 6 &&
         cat.projectKey === pk &&
         cat.syncedAt &&
-        Date.now() - new Date(cat.syncedAt).getTime() < 5 * 60 * 1000;
+        Date.now() - new Date(cat.syncedAt).getTime() < CATALOG_TTL;
       if (fresh) return;
       (async () => {
         try {
@@ -3608,6 +4135,7 @@ export default function AvalancheView() {
   const folders = useMemo(() => meta.folders || [], [meta.folders]);
   const ticketFolders = useMemo(() => meta.ticket_folders || {}, [meta.ticket_folders]);
 
+  const LIST_COL_MAP = { Key: "Issue key", Summary: "Summary", Type: "Issue Type", Status: "Status", Priority: "Priority", Assignee: "Assignee", "Int.": "Internal Priority" };
   const filteredItems = useMemo(() => {
     let items = listItems;
     if (activeFolder !== "All") {
@@ -3618,12 +4146,23 @@ export default function AvalancheView() {
       }
     }
     const q = filterText.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter((it) => {
-      const blob = [it["Issue key"], it.Summary, it.Status, it.Assignee, it.Labels, it["Issue Type"], it.Priority].filter(Boolean).join(" ").toLowerCase();
-      return blob.includes(q);
-    });
-  }, [listItems, filterText, activeFolder, ticketFolders]);
+    if (q) {
+      items = items.filter((it) => {
+        const blob = [it["Issue key"], it.Summary, it.Status, it.Assignee, it.Labels, it["Issue Type"], it.Priority].filter(Boolean).join(" ").toLowerCase();
+        return blob.includes(q);
+      });
+    }
+    if (sortCol) {
+      const field = LIST_COL_MAP[sortCol] || sortCol;
+      const dir = sortDir === "desc" ? -1 : 1;
+      items = [...items].sort((a, b) => {
+        const va = String(a[field] || "").toLowerCase();
+        const vb = String(b[field] || "").toLowerCase();
+        return va < vb ? -dir : va > vb ? dir : 0;
+      });
+    }
+    return items;
+  }, [listItems, filterText, activeFolder, ticketFolders, sortCol, sortDir]);
 
   const kanbanColumns = useMemo(() => {
     const kc = meta.kanban_columns;
@@ -3993,6 +4532,8 @@ export default function AvalancheView() {
     persist(templates, { ...meta, bundle: nb }, listItems);
   };
 
+  const [bundleReport, setBundleReport] = useState(null); // null | array of result rows
+
   const uploadBundle = async () => {
     if (!client || bundle.length === 0) return;
     setBusy(true); setError(null);
@@ -4001,26 +4542,31 @@ export default function AvalancheView() {
     for (let i = remaining.length - 1; i >= 0; i--) {
       const ticket = remaining[i];
       const k = ticket["Issue key"] || ticket["Issue id"];
+      const summary = ticket.Summary || "";
       try {
         const resolved = applyVariables(ticket);
         if (String(k).startsWith("LOCAL-")) {
           const fields = buildCreateFieldsFromTicket(resolved, cfg.defaultProjectKey);
           const result = await client.createIssue(fields);
-          results.push({ key: k, ok: true, msg: "Created " + (result.key || result.id) });
+          const jiraKey = result.key || result.id || k;
+          results.push({ localKey: k, jiraKey, summary, ok: true, action: "created" });
         } else {
           const fields = buildUpdateFieldsFromTicket(resolved);
           const note = await pushUpdateWithRetry(k, fields);
-          results.push({ key: k, ok: true, msg: "Updated" + (note ? " " + note : "") });
+          results.push({ localKey: k, jiraKey: k, summary, ok: true, action: "updated", note });
         }
         remaining.splice(i, 1);
-      } catch (e) { results.push({ key: k, ok: false, msg: String(e.message || e) }); }
+      } catch (e) {
+        results.push({ localKey: k, jiraKey: k, summary, ok: false, action: "failed", msg: String(e.message || e) });
+      }
     }
     setBundle(remaining);
     persist(templates, { ...meta, bundle: remaining }, listItems);
     const ok = results.filter((r) => r.ok).length;
     setStatusMsg("Bundle: " + ok + "/" + results.length + " succeeded.");
     setBusy(false);
-    if (ok > 0) refreshAll();
+    if (ok > 0) { refreshAll(); setBundleReport({ results, baseUrl: cfg.jiraBaseUrl }); }
+    else setBundleReport({ results, baseUrl: cfg.jiraBaseUrl });
   };
 
   /* Template CRUD */
@@ -4070,6 +4616,119 @@ export default function AvalancheView() {
   };
   const toggleSelectKey = (key) => { setSelectedKeys((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next; }); };
   const toggleSelectAll = () => { if (selectedKeys.size === filteredItems.length) setSelectedKeys(new Set()); else setSelectedKeys(new Set(filteredItems.map((it) => it["Issue key"] || it["Issue id"]))); };
+
+  /* --- Kanban pointer-drag (mirrors chess pattern: pointer capture + body ghost + window listeners) --- */
+  const [kbDragKey, setKbDragKey] = useState(null);
+  const [kbDragOverCol, setKbDragOverCol] = useState(null);
+  const kbDragRef = useRef(null);
+  const kbGhostRef = useRef(null);
+  const kbColRefsMap = useRef({});
+  const kbCaptureRef = useRef(null);
+
+  const kbHitCol = useCallback(function (cx, cy) {
+    var map = kbColRefsMap.current;
+    for (var name in map) {
+      var el = map[name];
+      if (!el) continue;
+      var r = el.getBoundingClientRect();
+      if (cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom) return name;
+    }
+    return null;
+  }, []);
+
+  const kbEndDrag = useCallback(function (e) {
+    kbDragRef.current = null;
+    try {
+      var el = kbCaptureRef.current;
+      var pid = e && e.pointerId;
+      if (el && pid != null && el.hasPointerCapture && el.hasPointerCapture(pid)) el.releasePointerCapture(pid);
+    } catch {}
+    kbCaptureRef.current = null;
+    setKbDragKey(null);
+    setKbDragOverCol(null);
+    var ghost = kbGhostRef.current;
+    if (ghost) { try { ghost.remove(); } catch {} kbGhostRef.current = null; }
+  }, []);
+
+  const kbPointerDown = useCallback(function (e, key, summary) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try { kbCaptureRef.current = e.currentTarget; e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+    kbDragRef.current = { key: key, summary: summary, startX: e.clientX, startY: e.clientY, started: false };
+    setKbDragKey(key);
+  }, []);
+
+  useEffect(function () {
+    if (!kbDragKey) return;
+    var onMove = function (e) {
+      var d = kbDragRef.current;
+      if (!d) return;
+      var cx = e.clientX; var cy = e.clientY;
+      if (!d.started) {
+        if (Math.abs(cx - d.startX) < 5 && Math.abs(cy - d.startY) < 5) return;
+        d.started = true;
+      }
+      var ghost = kbGhostRef.current;
+      if (!ghost) {
+        ghost = document.createElement("div");
+        ghost.setAttribute("aria-hidden", "true");
+        var s = ghost.style;
+        s.position = "fixed"; s.pointerEvents = "none"; s.zIndex = "2147483646";
+        s.padding = "6px 10px"; s.borderRadius = "6px"; s.maxWidth = "220px";
+        s.fontSize = "11px"; s.lineHeight = "1.4"; s.fontFamily = "system-ui,sans-serif";
+        s.background = "rgba(30,30,30,0.92)"; s.color = "#f5e6d0"; s.border = "1px solid rgba(211,166,37,0.5)";
+        s.boxShadow = "0 8px 24px rgba(0,0,0,0.5)"; s.transform = "translate(-50%,-110%)";
+        s.overflow = "hidden"; s.textOverflow = "ellipsis"; s.whiteSpace = "nowrap";
+        ghost.textContent = (d.key || "") + " — " + (d.summary || "").slice(0, 60);
+        document.body.appendChild(ghost);
+        kbGhostRef.current = ghost;
+      }
+      ghost.style.left = cx + "px";
+      ghost.style.top = cy + "px";
+      var col = kbHitCol(cx, cy);
+      setKbDragOverCol(col);
+    };
+    var onUp = function (e) {
+      var d = kbDragRef.current;
+      if (!d) { kbEndDrag(e); return; }
+      if (!d.started) {
+        kbEndDrag(e);
+        onSelectRow(d.key);
+        return;
+      }
+      var colName = kbHitCol(e.clientX, e.clientY);
+      kbEndDrag(e);
+      if (!colName || !d.key) return;
+      var ticket = listItems.find(function (it) { return (it["Issue key"] || it["Issue id"]) === d.key; });
+      if (!ticket) return;
+      if (columnForTicket(ticket) === colName) return;
+      var col = kanbanColumns.find(function (c) { return c.name === colName; });
+      if (!col) return;
+      var newStatus = col.statuses[0] || col.name;
+      var updated = { ...ticket, Status: newStatus };
+      var next = listItems.map(function (it) { return (it["Issue key"] || it["Issue id"]) === d.key ? updated : it; });
+      var inBundle = bundle.find(function (b) { return (b["Issue key"] || b["Issue id"]) === d.key; });
+      var nb = inBundle
+        ? bundle.map(function (b) { return (b["Issue key"] || b["Issue id"]) === d.key ? updated : b; })
+        : [...bundle, updated];
+      setBundle(nb);
+      persist(templates, { ...meta, bundle: nb }, next);
+      setStatusMsg("Moved " + d.key + " → " + colName + " (added to bundle)");
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return function () {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [kbDragKey, kbHitCol, kbEndDrag, listItems, bundle, kanbanColumns, meta, templates, persist]);
+
+  useEffect(function () {
+    return function () { var g = kbGhostRef.current; if (g) { try { g.remove(); } catch {} } };
+  }, []);
 
   const tabStyle = (active) => ({
     padding: "4px 10px", fontSize: 12, fontWeight: 600, fontFamily: T.body,
@@ -4362,7 +5021,10 @@ export default function AvalancheView() {
                         <input type="checkbox" checked={selectedKeys.size > 0 && selectedKeys.size === filteredItems.length} onChange={toggleSelectAll} style={{ accentColor: T.accent }} />
                       </th>
                       {["Key", "Summary", "Type", "Status", "Priority", "Assignee", "Int."].map((h) => (
-                        <th key={h} style={{ padding: "6px 8px", textAlign: "left", fontSize: 10, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: T.muted, borderBottom: "1px solid " + T.border }}>{h}</th>
+                        <th key={h} style={{ padding: "6px 8px", textAlign: "left", fontSize: 10, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: sortCol === h ? T.accent : T.muted, borderBottom: "1px solid " + T.border, cursor: "pointer", userSelect: "none" }}
+                          onClick={() => { if (sortCol === h) { setSortDir((d) => d === "asc" ? "desc" : "asc"); } else { setSortCol(h); setSortDir("asc"); } }}>
+                          {h}{sortCol === h ? (sortDir === "asc" ? " ▲" : " ▼") : ""}
+                        </th>
                       ))}
                     </tr>
                   </thead>
@@ -4404,7 +5066,7 @@ export default function AvalancheView() {
           )}
 
           {viewMode === "kanban" && (
-            <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+            <div style={{ display: "flex", flexDirection: "column", height: "100%", touchAction: "none" }}>
               <div style={{ padding: "6px 12px", borderBottom: "1px solid " + T.border, display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 11, color: T.muted }}>Folder:</span>
                 <select style={{ ...selectStyle, width: "auto", fontSize: 11, padding: "2px 8px" }} value={activeFolder} onChange={(e) => setActiveFolder(e.target.value)}>
@@ -4414,23 +5076,33 @@ export default function AvalancheView() {
               <div style={{ display: "flex", flex: 1, gap: 10, overflowX: "auto", padding: 12 }}>
                 {kanbanColumns.map((col, colIdx) => {
                   const colItems = filteredItems.filter((it) => columnForTicket(it) === col.name);
+                  const isDropTarget = kbDragOverCol === col.name;
                   return (
-                    <div key={col.name || colIdx} style={{ width: 260, flexShrink: 0, display: "flex", flexDirection: "column", borderRadius: 8, border: "1px solid " + T.border, overflow: "hidden" }}>
-                      <div style={{ padding: "8px 12px", fontFamily: T.heading, fontSize: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: T.accent, borderBottom: "1px solid " + T.border, background: "rgba(211,166,37,0.06)" }}>
+                    <div key={col.name || colIdx}
+                      ref={(el) => { kbColRefsMap.current[col.name] = el; }}
+                      style={{ width: 260, flexShrink: 0, display: "flex", flexDirection: "column", borderRadius: 8, border: isDropTarget ? "2px solid " + T.accent : "1px solid " + T.border, overflow: "hidden", background: isDropTarget ? "rgba(211,166,37,0.06)" : "transparent", transition: "border 150ms ease, background 150ms ease" }}>
+                      <div style={{ padding: "8px 12px", fontFamily: T.heading, fontSize: 12, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.06em", color: T.accent, borderBottom: "1px solid " + T.border, background: isDropTarget ? "rgba(211,166,37,0.12)" : "rgba(211,166,37,0.06)" }}>
                         {col.name} ({colItems.length})
                       </div>
-                      <div style={{ flex: 1, overflowY: "auto", padding: 6, display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ flex: 1, overflowY: "auto", padding: 6, display: "flex", flexDirection: "column", gap: 6, minHeight: 60 }}>
                         {colItems.map((it) => {
                           const k = it["Issue key"] || it["Issue id"];
+                          const isDragging = kbDragKey === k && kbDragRef.current && kbDragRef.current.started;
+                          const inBundle = bundle.some((b) => (b["Issue key"] || b["Issue id"]) === k);
                           return (
-                            <button key={k} type="button" style={{ textAlign: "left", padding: "8px 10px", borderRadius: 6, border: "1px solid " + T.border, background: T.card, cursor: "pointer", fontFamily: T.body, fontSize: 12 }}
-                              onClick={() => onSelectRow(k)}
-                              onMouseEnter={(e) => { e.currentTarget.style.background = "rgba(211,166,37,0.08)"; }}
-                              onMouseLeave={(e) => { e.currentTarget.style.background = T.card; }}>
-                              <div style={{ fontFamily: T.mono, fontSize: 10, color: T.accent, marginBottom: 3 }}>{k}</div>
-                              <div style={{ color: T.text, lineHeight: 1.4, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{it.Summary}</div>
-                              {it.Assignee && <div style={{ fontSize: 10, color: T.muted, marginTop: 4 }}>{it.Assignee}</div>}
-                            </button>
+                            <div key={k}
+                              onPointerDown={(e) => kbPointerDown(e, k, it.Summary)}
+                              style={{ textAlign: "left", padding: "8px 10px", borderRadius: 6, border: inBundle ? "1px solid " + T.accent : "1px solid " + T.border, background: T.card, cursor: "grab", fontFamily: T.body, fontSize: 12, opacity: isDragging ? 0.35 : 1, transition: "opacity 120ms ease", boxShadow: inBundle ? "inset 0 0 0 1px rgba(211,166,37,0.15)" : "none", touchAction: "none", userSelect: "none" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 4, marginBottom: 3 }}>
+                                <span style={{ fontFamily: T.mono, fontSize: 10, color: T.accent, flex: 1 }}>{k}</span>
+                                {inBundle && <span style={{ fontSize: 8, padding: "1px 4px", borderRadius: 3, background: "rgba(211,166,37,0.2)", color: T.accent, fontWeight: 600 }}>BUNDLE</span>}
+                              </div>
+                              <div style={{ color: T.text, lineHeight: 1.4, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden", pointerEvents: "none" }}>{it.Summary}</div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 4, pointerEvents: "none" }}>
+                                {it.Assignee && <span style={{ fontSize: 10, color: T.muted }}>{it.Assignee}</span>}
+                                {it.Priority && <span style={{ fontSize: 9, color: T.muted, marginLeft: "auto" }}>{it.Priority}</span>}
+                              </div>
+                            </div>
                           );
                         })}
                       </div>
@@ -4607,6 +5279,8 @@ export default function AvalancheView() {
           setStatusMsg("Imported " + tickets.length + " ticket(s) to bundle.");
           setViewMode("list");
         }} />}
+
+      {bundleReport && <BundleReportModal report={bundleReport} onClose={() => setBundleReport(null)} />}
     </div>
   );
 }

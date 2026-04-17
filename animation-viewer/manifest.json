@@ -1,8 +1,8 @@
 {
     "id":  "animation-viewer",
     "name":  "Animation Viewer",
-    "version":  "1.5.1",
-    "description":  "Browse, preview, and sequence UE animation assets. Scans the local Content folder, matches video exports, connects to UE Remote Control for live preview and one-click MP4 export via Movie Render Queue.",
+    "version":  "2.48.0",
+    "description":  "Browse, preview, and sequence UE animation assets. v2.48.0: 5-approach socket extraction (direct call, get_sockets_by_tag, array, find_socket brute-force, tagged search). UE Python debug log always visible with color-coded entries. Socket cards show both UE and Three.js coordinates. Viewer persists across tabs. Raw JSON dump available.",
     "author":  "WB Games Studio",
     "category":  "tools",
     "icon":  "activity",
