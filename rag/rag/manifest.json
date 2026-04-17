@@ -1,0 +1,19 @@
+{
+    "id":  "rag",
+    "name":  "Procedural RAG Engine",
+    "version":  "1.6.8",
+    "description":  "Procedural retrieval-augmented generation with concentric ring search, five Hogwarts professor agents, dual-registry architecture, and improved shard loader (sourceLabel + sourceKind from JSONL). Zero AI dependencies at search time.",
+    "author":  "WB Games Studio",
+    "category":  "ai",
+    "icon":  "sparkles",
+    "defaultEnabled":  false,
+    "dependencies":  [
+                         "ai"
+                     ],
+    "provides":  {
+                     "entries":  {
+                                     "service":  "ragService.js",
+                                     "settings":  "RagView.jsx"
+                                 }
+                 }
+}
