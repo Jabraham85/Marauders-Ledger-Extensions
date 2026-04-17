@@ -140,7 +140,7 @@
                        {
                            "id":  "chess",
                            "name":  "Wizard\u0027s Chess",
-                           "version":  "1.3.8",
+                           "version":  "1.3.7",
                            "description":  "Two-player chess with live challenges, timed and casual (untimed) games, move history replay, drag-to-move, encrypted in-game chat, lobby your-turn alerts, undo requests, leaderboard, and solo play (both sides or vs bot). Synced via shared folder for multiplayer across the studio.",
                            "author":  "WB Games Studio",
                            "category":  "community",
@@ -239,7 +239,7 @@
                        {
                            "id":  "cue-tracker",
                            "name":  "GrudgeDB",
-                           "version":  "3.5.2",
+                           "version":  "3.5.1",
                            "description":  "GrudgeDB v3.5.1 â€” Wwise Browser auto-navigates to Music (Migrated). Ctrl+Click / Shift+Click multi-cell selection with bulk edit.",
                            "author":  "WB Games Audio",
                            "category":  "tools",
@@ -369,7 +369,7 @@
                        {
                            "id":  "knowledgeSources",
                            "name":  "Knowledge Sources",
-                           "version":  "1.4.3",
+                           "version":  "1.4.2",
                            "description":  "Knowledge Sources Hub with disk-persisted site crawling (wiki/generic), Potter DB REST API connector with shard output, UE Content resharding, Confluence sync, shared shard management, and taxonomy grouping.",
                            "author":  "WB Games Studio",
                            "category":  "ai",
@@ -510,7 +510,7 @@
                        {
                            "id":  "rag",
                            "name":  "Procedural RAG Engine",
-                           "version":  "1.6.8",
+                           "version":  "1.6.7",
                            "description":  "Procedural retrieval-augmented generation with concentric ring search, five Hogwarts professor agents, dual-registry architecture, and improved shard loader (sourceLabel + sourceKind from JSONL). Zero AI dependencies at search time.",
                            "author":  "WB Games Studio",
                            "category":  "ai",
